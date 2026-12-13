@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/ksp_assets", "crates/ksp_core", "crates/ksp_render", "crates/ksp_launcher"]
+resolver = "3"
+
+[package]
+name = "kernel-space-program"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
