@@ -1,6 +1,8 @@
 mod camera;
 mod canvas;
 mod prepare;
+mod runtime;
+mod unity_host;
 
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -814,6 +816,9 @@ mod tests {
         scene_graph::SceneGraph,
         unity::{self, Scene},
     };
+    use rustydotnet::values::Value;
+    #[allow(unused_imports)]
+    use super::runtime::ScriptRuntime;
 
     #[test]
     fn window_title_remains_unchanged() {
@@ -951,6 +956,163 @@ mod tests {
         assert_eq!(messages[0], "parse: started");
         assert!(messages[1].starts_with("parse: failed in "));
         assert_eq!(messages.len(), 2);
+    }
+
+    /// Diagnostic dump: print LoadingScreen's Awake CIL with every metadata
+    /// token resolved to a human-readable member name. Run with
+    /// `cargo test -p ksp_client dump_loading_screen_awake -- --nocapture`.
+    #[test]
+    fn dump_loading_screen_awake() {
+        use rustydotnet::assembly::Assembly;
+        use rustydotnet::il::{MethodBody, Operand};
+        use rustydotnet::md_tables::{token_rid, token_table, TableId};
+
+        let dll = "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll";
+        let Ok(data) = std::fs::read(dll) else { return };
+        let asm = Assembly::load_bytes(data, dll).unwrap();
+        let td = asm.find_typedef_by_fullname("LoadingScreen").unwrap();
+        let target = std::env::var("DUMP_METHOD").unwrap_or_else(|_| "Awake".into());
+        let awake = asm.find_method(td, &target).unwrap().unwrap();
+        let row = asm.md.methoddef_row(&asm.pe, awake).unwrap();
+        let body = MethodBody::decode(&asm.pe, row.rva).unwrap();
+
+        let describe = |token: u32| -> String {
+            let table = token_table(token);
+            let rid = token_rid(token);
+            match table {
+                Some(TableId::MemberRef) => {
+                    let mr = asm.md.memberref_row(&asm.pe, rid).unwrap();
+                    let cls = match mr.class {
+                        (TableId::TypeRef, tr) => {
+                            let t = asm.md.typeref_row(&asm.pe, tr).unwrap();
+                            format!("{}.{}", t.namespace, t.name)
+                        }
+                        (tab, r) => format!("{tab:?}#{r}"),
+                    };
+                    format!("{cls}::{}", mr.name)
+                }
+                Some(TableId::Field) => {
+                    let f = asm.md.field_row(&asm.pe, rid).unwrap();
+                    format!("field {}", f.name)
+                }
+                Some(TableId::MethodDef) => {
+                    let m = asm.md.methoddef_row(&asm.pe, rid).unwrap();
+                    format!("MethodDef {}", m.name)
+                }
+                Some(TableId::TypeRef) => {
+                    let t = asm.md.typeref_row(&asm.pe, rid).unwrap();
+                    format!("{}.{}", t.namespace, t.name)
+                }
+                Some(TableId::TypeSpec) => "TypeSpec".to_string(),
+                _ => format!("token 0x{token:08X}"),
+            }
+        };
+
+        println!("== LoadingScreen.{target} (rid {awake}) ==");
+        for ins in &body.instrs {
+            let extra = match ins.operand {
+                Operand::Token(t) => format!("  ; {}", describe(t)),
+                _ => String::new(),
+            };
+            println!("IL_{:04X}: {:?} {:?}{}", ins.offset, ins.op, ins.operand, extra);
+        }
+    }
+
+    /// End-to-end proof of the interpreter bridge: load the real
+    /// `Assembly-CSharp.dll`, instantiate `LoadingScreen`, and run its `Awake`
+    /// through the Unity host hook. Skips silently when the KSP install or the
+    /// DLL is unavailable on this machine. This test is the canary for which
+    /// host icalls `Awake` still needs — run it and read `unhandled`.
+    #[test]
+    fn loading_screen_awake_runs_through_interpreter() {
+        use super::runtime::ScriptRuntime;
+        use std::path::PathBuf;
+
+        let managed = PathBuf::from(
+            "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        );
+        if !managed.is_file() {
+            return;
+        }
+        let app_root = "C:/Steam/steamapps/common/Kerbal Space Program".to_string();
+        let mut rt = match ScriptRuntime::load(&managed, app_root) {
+            Ok(rt) => rt,
+            Err(e) => panic!("runtime load failed: {e}"),
+        };
+
+        let this = match rt.instantiate("LoadingScreen") {
+            Ok(Some(this)) => this,
+            Ok(None) => panic!("LoadingScreen type not found in assembly"),
+            Err(e) => panic!("instantiate failed: {e}"),
+        };
+
+        // Helper: run Awake and, on error, dump the last CIL instructions.
+        let run_and_explain = |rt: &mut ScriptRuntime, this: &Value| -> Result<bool, String> {
+            rt.vm_proxy_set_trace(true);
+            let r = rt.invoke_message("LoadingScreen", this, "Awake");
+            if r.is_err() {
+                rt.dump_trace(30);
+            }
+            r
+        };
+
+        // `LoadingScreen` is serialized empty in ksploading.unity: tipsText,
+        // scrollBar, scrollBarText, scrollBarTextMasked, screenImage are all
+        // null. The real Awake dereferences them immediately, so first we prove
+        // the empty instance raises a faithful NullReferenceException…
+        let empty_outcome = run_and_explain(&mut rt, &this);
+        let _ = rt.take_effects();
+        match empty_outcome {
+            Err(e) => assert!(
+                e.contains("NullReferenceException"),
+                "empty instance must NRE on tipsText, got: {e}"
+            ),
+            Ok(_) => panic!("empty LoadingScreen must not complete Awake"),
+        }
+
+        // …then we inject real component instances (the host's job once the
+        // scene graph resolves them) and prove Awake runs to completion and
+        // drives the host effects (text clears, progress reset, userScreensPath).
+        let tmp = rt.instantiate("TMPro.TextMeshProUGUI").unwrap().unwrap();
+        let bar = rt.instantiate("KSP.UI.ProgressBar").unwrap().unwrap();
+        for (field, val) in [
+            ("tipsText", tmp.clone()),
+            ("scrollBarText", tmp.clone()),
+            ("scrollBarTextMasked", tmp.clone()),
+        ] {
+            // The TMP setters are internal MethodDefs; a non-null receiver is
+            // enough for Awake's assignments to pass the null check.
+            assert!(
+                rt.set_field(&this, field, val).unwrap(),
+                "field {field} must exist on LoadingScreen"
+            );
+        }
+        assert!(rt.set_field(&this, "scrollBar", bar).unwrap());
+        // Confirm the injections actually landed (non-null) before running.
+        for field in ["tipsText", "scrollBar", "scrollBarText", "scrollBarTextMasked"] {
+            assert_eq!(
+                rt.field_is_null(&this, field).unwrap(),
+                Some(false),
+                "field {field} should be non-null after injection"
+            );
+        }
+
+        let outcome = run_and_explain(&mut rt, &this);
+        let effects = rt.take_effects();
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => panic!("Awake should exist on LoadingScreen"),
+            Err(e) => panic!(
+                "injected Awake should complete, got: {e}\n  \
+                 logs={:?}\n  text_sets={:?}\n  progress={:?}\n  unhandled={:?}",
+                effects.logs, effects.text_sets, effects.progress_sets, effects.unhandled
+            ),
+        }
+        // Awake sets userScreensPath via KSPUtil.ApplicationRootPath + Concat.
+        assert!(
+            !rt.field_is_null(&this, "userScreensPath").unwrap().unwrap(),
+            "Awake should have populated userScreensPath"
+        );
     }
 }
 

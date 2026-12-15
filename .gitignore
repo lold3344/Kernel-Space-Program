@@ -30,3 +30,4 @@ rustc-ice-*.txt
 /target
 CLAUDE.md
 MIGRATION_MAP.md
+TODO.md

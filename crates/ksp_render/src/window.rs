@@ -130,21 +130,12 @@ fn camera_clear_attachments(flags: i64, color: [f32; 4]) -> ([vk::ClearAttachmen
             },
         });
     match flags {
-        // Depth only: Unity `Don't clear`; alpha of the solid color is forced
-        // so an accidental color clear would stay invisible rather than fade
-        // the frame (loading scene cameras 71/72 rely on this semantics).
-        3 => (
-            [
-                vk::ClearAttachment::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .color_attachment(0)
-                    .clear_value(vk::ClearValue {
-                        color: vk::ClearColorValue { float32: color },
-                    }),
-                depth_attachment,
-            ],
-            1,
-        ),
+        // Skybox (fallback: solid color) and Solid Color clear both color+depth.
+        1 | 2 => ([color_attachment, depth_attachment], 2),
+        // Depth only: the color buffer keeps the previous camera's image
+        // (loading scene cameras 71/72 rely on this semantics).
+        3 => ([depth_attachment, color_attachment], 1),
+        // Don't clear.
         _ => ([color_attachment, depth_attachment], 0),
     }
 }
