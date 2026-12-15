@@ -1,5 +1,39 @@
 //! Vulkan capability discovery and renderer-independent sampling mathematics.
-//! No device, surface, swapchain, or rendering pipeline is created.
+
+pub mod overlay;
+pub mod scene;
+pub mod window;
+
+pub fn compile_wgsl(
+    source: &str,
+    stage: naga::ShaderStage,
+    entry: &str,
+) -> Result<Vec<u32>, String> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::PUSH_CONSTANT,
+    )
+    .validate(&module)
+    .map_err(|e| e.to_string())?;
+    if !module
+        .entry_points
+        .iter()
+        .any(|e| e.stage == stage && e.name == entry)
+    {
+        return Err(format!("missing {stage:?} entry point {entry}"));
+    }
+    naga::back::spv::write_vec(
+        &module,
+        &info,
+        &naga::back::spv::Options::default(),
+        Some(&naga::back::spv::PipelineOptions {
+            shader_stage: stage,
+            entry_point: entry.to_owned(),
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
 
 use ash::{vk, Entry, Instance};
 use std::{
@@ -225,6 +259,35 @@ pub fn reversed_z_perspective(
     }
 }
 
+/// Right-handed orthographic projection with near depth 1 and far depth 0.
+pub fn reversed_z_orthographic(
+    half_height: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> Option<[[f32; 4]; 4]> {
+    if ![half_height, aspect, near, far]
+        .iter()
+        .all(|v| v.is_finite())
+        || half_height <= 0.0
+        || aspect <= 0.0
+        || far <= near
+    {
+        return None;
+    }
+    let matrix = [
+        [1.0 / (half_height * aspect), 0.0, 0.0, 0.0],
+        [0.0, 1.0 / half_height, 0.0, 0.0],
+        [0.0, 0.0, 1.0 / (far - near), 0.0],
+        [0.0, 0.0, far / (far - near), 1.0],
+    ];
+    matrix
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(matrix)
+}
+
 /// Radical inverse in the given base. Base must be at least two.
 pub fn halton(mut index: u64, base: u32) -> Option<f64> {
     if base < 2 {
@@ -250,6 +313,14 @@ pub fn halton_jitter(index: u64) -> Option<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wgsl_compilation_and_entry_validation() {
+        let source = "@vertex fn vertex_main() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }";
+        let spirv = compile_wgsl(source, naga::ShaderStage::Vertex, "vertex_main").unwrap();
+        assert_eq!(spirv[0], 0x0723_0203);
+        assert!(compile_wgsl(source, naga::ShaderStage::Fragment, "vertex_main").is_err());
+        assert!(compile_wgsl("invalid", naga::ShaderStage::Vertex, "main").is_err());
+    }
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-5, "{a} != {b}");
     }
@@ -262,6 +333,36 @@ mod tests {
         assert!(depth(-1.0) > depth(-10.0));
         close(m[0][0], 0.5);
         close(m[1][1], 1.0);
+    }
+    #[test]
+    fn orthographic_signed_clip_planes() {
+        for (near, far) in [(-300.0_f32, 1100.0_f32), (0.0, 1.0), (-2.0, -1.0)] {
+            let m = reversed_z_orthographic(240.0, 1.0, near, far).unwrap();
+            close(-near * m[2][2] + m[3][2], 1.0);
+            close(-far * m[2][2] + m[3][2], 0.0);
+            close((-(near + far) * 0.5) * m[2][2] + m[3][2], 0.5);
+        }
+        for (near, far) in [
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (f32::NAN, 1.0),
+            (0.0, f32::INFINITY),
+        ] {
+            assert!(reversed_z_orthographic(1.0, 1.0, near, far).is_none());
+        }
+        assert!(reversed_z_perspective(1.0, 1.0, -1.0, 1.0).is_none());
+        assert!(reversed_z_perspective(1.0, 1.0, 0.0, 1.0).is_none());
+    }
+    #[test]
+    fn orthographic_reversed_z_depth_and_scale() {
+        let m = reversed_z_orthographic(1.0, 2.0, 0.3, 1000.0).unwrap();
+        let depth = |z: f32| m[2][2] * z + m[3][2];
+        close(depth(-0.3), 1.0);
+        close(depth(-1000.0), 0.0);
+        close(m[0][0], 0.5);
+        close(m[1][1], 1.0);
+        assert!(reversed_z_orthographic(0.0, 1.0, 0.3, 1000.0).is_none());
+        assert!(reversed_z_orthographic(1.0, f32::NAN, 0.3, 1000.0).is_none());
     }
     #[test]
     fn projection_rejects_invalid_values() {

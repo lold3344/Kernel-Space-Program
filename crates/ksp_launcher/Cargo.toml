@@ -3,3 +3,13 @@ name = "ksp_launcher"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+blake3 = "1"
+ksp_assets = { path = "../ksp_assets" }
+rayon = "1"
+tempfile = "3"
+yaml-rust2 = "0.13"
+
+[dev-dependencies]
+png = "0.17"
+

@@ -62,7 +62,7 @@ impl Scene {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Document {
     pub class_id: i32,
     pub file_id: i64,
@@ -70,7 +70,19 @@ pub struct Document {
     pub data: Yaml,
 }
 
+/// Parse Unity YAML. The streaming splitter below preserves every serialised
+/// scalar verbatim (including mesh hex blobs and Infinity constants), which
+/// `unity-parse`'s lossy scalar heuristic cannot; `unity-parse` itself is
+/// wired into the test-suite as a differential oracle instead
+/// (`unity_parse_crosscheck`).
 pub fn parse(input: &str) -> Result<Vec<Document>, String> {
+    parse_as(input, "scene.unity")
+}
+
+/// Same as [`parse`], with an explicit file name used for extension-based
+/// asset classification and error messages.
+pub fn parse_as(input: &str, _file_name: &str) -> Result<Vec<Document>, String> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut documents = Vec::new();
     let mut header: Option<(i32, i64, bool)> = None;
     let mut body = String::new();
@@ -100,7 +112,24 @@ pub fn parse(input: &str) -> Result<Vec<Document>, String> {
             }
             header = Some((class_id, file_id, stripped));
         } else if header.is_some() {
-            body.push_str(line);
+            let trimmed = line.trim_start();
+            let buffer = ["m_IndexBuffer:", "_typelessdata:"]
+                .iter()
+                .find_map(|key| trimmed.strip_prefix(key));
+            if header.is_some_and(|(class_id, _, _)| class_id == 43)
+                && let Some(value) = buffer
+                && !value.trim().is_empty()
+                && value.trim().bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let offset = line.len() - value.len();
+                body.push_str(&line[..offset]);
+                body.push(' ');
+                body.push('\'');
+                body.push_str(value.trim());
+                body.push('\'');
+            } else {
+                body.push_str(line);
+            }
             body.push('\n');
         } else if !line.trim().is_empty()
             && !line.starts_with('%')
@@ -171,6 +200,16 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn accepts_bom_before_directives_or_document_header() {
+        for prefix in ["", "%YAML 1.1\r\n%TAG !u! tag:unity3d.com,2011:\r\n"] {
+            let input = format!("\u{feff}{prefix}--- !u!114 &-42 stripped\r\nExample: {{}}\r\n");
+            let docs = parse(&input).unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_eq!((docs[0].class_id, docs[0].file_id), (114, -42));
+            assert!(docs[0].stripped);
+        }
     }
     #[test]
     fn rejects_invalid_headers_and_yaml() {

@@ -172,6 +172,116 @@ pub fn find_flight_input_handlers<'a>(
     result
 }
 
+/// A serialized material, texture, or sprite dependency. An external path only
+/// locates the containing asset; its file ID may identify a subasset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetDependency {
+    pub source: std::path::PathBuf,
+    pub file_id: i64,
+    pub guid: String,
+    pub asset_path: Option<std::path::PathBuf>,
+}
+
+/// Collect external material/texture/sprite references from scene documents and
+/// recursively from referenced Unity YAML assets. Missing and binary assets are
+/// retained as dependencies, but cannot be traversed as YAML. Cycles are bounded.
+pub fn scene_asset_dependencies(scene: &Scene, index: &GuidIndex) -> Vec<AssetDependency> {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    let mut result = Vec::new();
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    for doc in scene.documents() {
+        collect_asset_refs(&doc.data, &PathBuf::new(), index, &mut result, &mut pending);
+    }
+    while let Some(path) = pending.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(documents) = crate::unity::parse(&text) else {
+            continue;
+        };
+        for doc in documents {
+            collect_asset_refs(&doc.data, &path, index, &mut result, &mut pending);
+        }
+    }
+    result
+}
+
+fn collect_asset_refs(
+    value: &Yaml,
+    source: &Path,
+    index: &GuidIndex,
+    result: &mut Vec<AssetDependency>,
+    pending: &mut Vec<std::path::PathBuf>,
+) {
+    match value {
+        Yaml::Hash(map) => {
+            for (key, child) in map {
+                let name = key.as_str().unwrap_or("").to_ascii_lowercase();
+                let relevant = name.contains("material")
+                    || name.contains("texture")
+                    || name.contains("sprite")
+                    || name == "m_texenvs";
+                if relevant {
+                    collect_dependency_values(child, source, index, result, pending);
+                } else {
+                    collect_asset_refs(child, source, index, result, pending);
+                }
+            }
+        }
+        Yaml::Array(items) => {
+            for item in items {
+                collect_asset_refs(item, source, index, result, pending);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_dependency_values(
+    value: &Yaml,
+    source: &Path,
+    index: &GuidIndex,
+    result: &mut Vec<AssetDependency>,
+    pending: &mut Vec<std::path::PathBuf>,
+) {
+    if let UnityReference::External { file_id, guid, .. } = parse_reference(value) {
+        let path = index.resolve(guid).map(Path::to_path_buf);
+        if let Some(path) = &path
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("mat") || s.eq_ignore_ascii_case("asset"))
+        {
+            pending.push(path.clone());
+        }
+        result.push(AssetDependency {
+            source: source.to_path_buf(),
+            file_id,
+            guid: guid.to_owned(),
+            asset_path: path,
+        });
+        return;
+    }
+    match value {
+        Yaml::Hash(map) => {
+            for (_, child) in map {
+                collect_dependency_values(child, source, index, result, pending);
+            }
+        }
+        Yaml::Array(items) => {
+            for child in items {
+                collect_dependency_values(child, source, index, result, pending);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +290,55 @@ mod tests {
 
     fn yaml(s: &str) -> Yaml {
         YamlLoader::load_from_str(s).unwrap().remove(0)
+    }
+
+    #[test]
+    fn resolves_material_texture_and_sprite_dependencies() {
+        let dir = std::env::temp_dir().join(format!("ksp-deps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let material = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let texture = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sprite = "cccccccccccccccccccccccccccccccc";
+        std::fs::write(dir.join("a.mat.meta"), format!("guid: {material}\n")).unwrap();
+        std::fs::write(dir.join("t.png.meta"), format!("guid: {texture}\n")).unwrap();
+        std::fs::write(dir.join("a.mat"), format!("--- !u!21 &2100000\nMaterial:\n  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {texture}, type: 3}}\n")).unwrap();
+        let text = format!(
+            "--- !u!23 &1\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {material}, type: 2}}\n  m_Sprite: {{fileID: 21300000, guid: {sprite}, type: 3}}\n"
+        );
+        let scene = Scene::from_documents(unity::parse(&text).unwrap()).unwrap();
+        let index = GuidIndex::scan(&dir).unwrap();
+        let deps = scene_asset_dependencies(&scene, &index);
+        assert_eq!(deps.len(), 3);
+        assert!(
+            deps.iter()
+                .any(|d| d.guid == texture && d.source == dir.join("a.mat"))
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.guid == sprite && d.asset_path.is_none())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn original_menu_materials_when_available() {
+        let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let Ok(input) = std::fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
+            return;
+        };
+        let index = GuidIndex::scan(root).unwrap();
+        let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
+        let dependencies = scene_asset_dependencies(&scene, &index);
+        assert!(
+            dependencies
+                .iter()
+                .any(|d| d.guid == "5fbb009b3dca21641b02efb540d3c71d" && d.asset_path.is_some())
+        );
+        assert!(dependencies.iter().any(|d| {
+            d.asset_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("NewMunSurfaceMapDiffuse.png"))
+        }));
     }
 
     #[test]

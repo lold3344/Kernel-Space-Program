@@ -1,0 +1,1104 @@
+//! Vulkan window presentation and indexed textured scene drawing.
+
+use crate::overlay::{Overlay, OverlayRect};
+use crate::scene::{Scene, Vertex};
+use ash::{vk, Entry};
+use gpu_allocator::vulkan::{
+    Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
+};
+use gpu_allocator::MemoryLocation;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::{
+    error::Error,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+};
+use winit::window::Window;
+
+#[derive(Debug)]
+pub enum WindowError {
+    Loader(ash::LoadingError),
+    Handle(raw_window_handle::HandleError),
+    Vulkan(vk::Result),
+    Allocation(gpu_allocator::AllocationError),
+    NoPresentDevice,
+    UnsupportedSurface,
+    Unusable,
+    Scene(String),
+    InvalidScene,
+    InvalidCameraClearFlags(i64),
+    SurfaceUnavailable,
+}
+impl fmt::Display for WindowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Loader(e) => write!(f, "Vulkan loader: {e}"),
+            Self::Handle(e) => write!(f, "window handle: {e}"),
+            Self::Vulkan(e) => write!(f, "Vulkan: {e}"),
+            Self::Allocation(e) => write!(f, "GPU allocator: {e}"),
+            Self::NoPresentDevice => write!(
+                f,
+                "no Vulkan graphics queue supports presentation and swapchains"
+            ),
+            Self::UnsupportedSurface => write!(f, "surface does not support a suitable swapchain"),
+            Self::Unusable => write!(f, "presentation failed and the device must be recreated"),
+            Self::Scene(e) => write!(f, "scene: {e}"),
+            Self::InvalidScene => write!(f, "invalid scene handle"),
+            Self::InvalidCameraClearFlags(flags) => {
+                write!(f, "invalid camera clear flags: {flags}")
+            }
+            Self::SurfaceUnavailable => write!(f, "render surface is unavailable"),
+        }
+    }
+}
+impl Error for WindowError {}
+impl From<vk::Result> for WindowError {
+    fn from(e: vk::Result) -> Self {
+        Self::Vulkan(e)
+    }
+}
+impl From<raw_window_handle::HandleError> for WindowError {
+    fn from(e: raw_window_handle::HandleError) -> Self {
+        Self::Handle(e)
+    }
+}
+
+struct InstanceState {
+    _entry: Entry,
+    instance: ash::Instance,
+    surface_loader: ash::khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+}
+impl Drop for InstanceState {
+    fn drop(&mut self) {
+        unsafe {
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Result of attempting to present a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStatus {
+    Presented,
+    Skipped,
+}
+
+/// A loaded mesh/texture pair, valid for the lifetime of its window device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneHandle {
+    owner: u64,
+    index: usize,
+}
+
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// One indexed draw with a column-major model-view-projection matrix.
+pub struct Draw {
+    pub scene: SceneHandle,
+    pub mvp: [[f32; 4]; 4],
+}
+
+/// Unity clear flags: 1 = skybox (background-color fallback), 2 = solid color,
+/// 3 = depth only, 4 = nothing. Transparent draws must be sorted back-to-front.
+pub struct CameraDraws<'a> {
+    pub clear_flags: i64,
+    pub background_color: [f32; 4],
+    pub opaque: &'a [Draw],
+    pub transparent: &'a [Draw],
+}
+
+fn camera_clear_attachments(flags: i64, color: [f32; 4]) -> ([vk::ClearAttachment; 2], usize) {
+    let color_attachment = vk::ClearAttachment::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .color_attachment(0)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue { float32: color },
+        });
+    let depth_attachment = vk::ClearAttachment::default()
+        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 0.0,
+                stencil: 0,
+            },
+        });
+    match flags {
+        // Depth only: Unity `Don't clear`; alpha of the solid color is forced
+        // so an accidental color clear would stay invisible rather than fade
+        // the frame (loading scene cameras 71/72 rely on this semantics).
+        3 => (
+            [
+                vk::ClearAttachment::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .color_attachment(0)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue { float32: color },
+                    }),
+                depth_attachment,
+            ],
+            1,
+        ),
+        _ => ([color_attachment, depth_attachment], 0),
+    }
+}
+
+#[cfg(test)]
+mod camera_clear_tests {
+    use super::*;
+
+    #[test]
+    fn unity_flags_select_attachments_and_reversed_depth() {
+        let color = [0.2, 0.4, 0.6, 0.8];
+        for flags in 1..=4 {
+            let (attachments, count) = camera_clear_attachments(flags, color);
+            assert_eq!(
+                count,
+                match flags {
+                    1 | 2 => 2,
+                    3 => 1,
+                    _ => 0,
+                }
+            );
+            if flags <= 2 {
+                assert_eq!(attachments[0].aspect_mask, vk::ImageAspectFlags::COLOR);
+                assert_eq!(unsafe { attachments[0].clear_value.color.float32 }, color);
+            }
+            if flags <= 3 {
+                let depth = &attachments[count - 1];
+                assert_eq!(depth.aspect_mask, vk::ImageAspectFlags::DEPTH);
+                assert_eq!(unsafe { depth.clear_value.depth_stencil.depth }, 0.0);
+            }
+        }
+    }
+}
+
+fn swapchain_extent(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> Option<vk::Extent2D> {
+    let mut extent = caps.current_extent;
+    if extent.width == u32::MAX {
+        let min = caps.min_image_extent;
+        let max = caps.max_image_extent;
+        if max.width == 0 || max.height == 0 {
+            return None;
+        }
+        extent.width = size.width.clamp(min.width, max.width);
+        extent.height = size.height.clamp(min.height, max.height);
+    }
+    (extent.width != 0 && extent.height != 0).then_some(extent)
+}
+
+#[cfg(test)]
+mod swapchain_tests {
+    use super::*;
+    use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn fixed_extent_defers_until_surface_recovers() {
+        let size = PhysicalSize::new(800, 600);
+        let mut caps = vk::SurfaceCapabilitiesKHR::default();
+        caps.current_extent.width = 640;
+        assert_eq!(swapchain_extent(&caps, size), None);
+        caps.current_extent.height = 480;
+        assert_eq!(swapchain_extent(&caps, size), Some(caps.current_extent));
+    }
+
+    #[test]
+    fn variable_extent_defers_before_clamping_to_surface_limits() {
+        let size = PhysicalSize::new(800, 100);
+        let mut caps = vk::SurfaceCapabilitiesKHR {
+            current_extent: vk::Extent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            min_image_extent: vk::Extent2D {
+                width: 320,
+                height: 240,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 0,
+                height: 480,
+            },
+            ..Default::default()
+        };
+        assert_eq!(swapchain_extent(&caps, size), None);
+        caps.max_image_extent.width = 640;
+        assert_eq!(
+            swapchain_extent(&caps, size),
+            Some(vk::Extent2D {
+                width: 640,
+                height: 240
+            })
+        );
+    }
+}
+
+struct SceneEntry {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    gpu: Option<Scene>,
+}
+
+/// Owns the window and all Vulkan objects that depend on its native handles.
+/// Call `resize` on window resize events and `present_clear` on redraw.
+pub struct WindowDevice {
+    allocator: Option<Arc<Mutex<Allocator>>>,
+    scenes: Vec<SceneEntry>,
+    overlay: Option<Overlay>,
+    owner: u64,
+    device: ash::Device,
+    state: InstanceState,
+    window: Arc<Window>,
+    pub physical_device: vk::PhysicalDevice,
+    pub queue: vk::Queue,
+    pub queue_family_index: u32,
+    swapchain_loader: ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    render_pass: vk::RenderPass,
+    framebuffers: Vec<vk::Framebuffer>,
+    depth_image: vk::Image,
+    depth_view: vk::ImageView,
+    depth_allocation: Option<Allocation>,
+    render_finished: Vec<vk::Semaphore>,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    image_available: vk::Semaphore,
+    fence: vk::Fence,
+    needs_resize: bool,
+    unusable: bool,
+}
+impl WindowDevice {
+    pub fn new(window: Arc<Window>) -> Result<Self, WindowError> {
+        let display = window.display_handle()?.as_raw();
+        let handle = window.window_handle()?.as_raw();
+        let entry = unsafe { Entry::load() }.map_err(WindowError::Loader)?;
+        let extensions = ash_window::enumerate_required_extensions(display)?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"ksp_render")
+            .api_version(vk::API_VERSION_1_0);
+        let info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(extensions);
+        let instance = unsafe { entry.create_instance(&info, None) }?;
+        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+        let mut state = InstanceState {
+            _entry: entry,
+            instance,
+            surface_loader,
+            surface: vk::SurfaceKHR::null(),
+        };
+        state.surface = unsafe {
+            ash_window::create_surface(&state._entry, &state.instance, display, handle, None)
+        }?;
+        let mut selected = None;
+        for physical in unsafe { state.instance.enumerate_physical_devices() }? {
+            let extensions = unsafe {
+                state
+                    .instance
+                    .enumerate_device_extension_properties(physical)
+            }?;
+            if !extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::khr::swapchain::NAME) { continue; }
+            for (index, family) in unsafe {
+                state
+                    .instance
+                    .get_physical_device_queue_family_properties(physical)
+            }
+            .iter()
+            .enumerate()
+            {
+                if family.queue_count > 0
+                    && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && unsafe {
+                        state.surface_loader.get_physical_device_surface_support(
+                            physical,
+                            index as u32,
+                            state.surface,
+                        )
+                    }?
+                {
+                    selected = Some((physical, index as u32));
+                    break;
+                }
+            }
+            if selected.is_some() {
+                break;
+            }
+        }
+        let (physical_device, queue_family_index) = selected.ok_or(WindowError::NoPresentDevice)?;
+        let priorities = [1.0];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&priorities)];
+        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&device_extensions);
+        let device = unsafe { state.instance.create_device(physical_device, &info, None) }?;
+        let allocator = match Allocator::new(&AllocatorCreateDesc {
+            instance: state.instance.clone(),
+            device: device.clone(),
+            physical_device,
+            debug_settings: Default::default(),
+            buffer_device_address: false,
+            allocation_sizes: Default::default(),
+        }) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { device.destroy_device(None) };
+                return Err(WindowError::Allocation(e));
+            }
+        };
+        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
+        let swapchain_loader = ash::khr::swapchain::Device::new(&state.instance, &device);
+        let mut this = Self {
+            allocator: Some(Arc::new(Mutex::new(allocator))),
+            scenes: Vec::new(),
+            overlay: None,
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            device,
+            state,
+            window,
+            physical_device,
+            queue,
+            queue_family_index,
+            swapchain_loader,
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            views: Vec::new(),
+            render_pass: vk::RenderPass::null(),
+            framebuffers: Vec::new(),
+            depth_image: vk::Image::null(),
+            depth_view: vk::ImageView::null(),
+            depth_allocation: None,
+            render_finished: Vec::new(),
+            extent: vk::Extent2D::default(),
+            format: vk::Format::UNDEFINED,
+            pool: vk::CommandPool::null(),
+            command: vk::CommandBuffer::null(),
+            image_available: vk::Semaphore::null(),
+            fence: vk::Fence::null(),
+            needs_resize: true,
+            unusable: false,
+        };
+        unsafe {
+            this.pool = this.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family_index)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            this.command = this.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(this.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            this.image_available = this
+                .device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+            this.fence = this.device.create_fence(
+                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                None,
+            )?;
+        }
+        this.recreate()?;
+        Ok(this)
+    }
+    pub fn window(&self) -> &Arc<Window> {
+        &self.window
+    }
+    pub fn instance(&self) -> &ash::Instance {
+        &self.state.instance
+    }
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+    pub fn surface(&self) -> vk::SurfaceKHR {
+        self.state.surface
+    }
+    pub fn surface_loader(&self) -> &ash::khr::surface::Instance {
+        &self.state.surface_loader
+    }
+    pub fn allocator(&self) -> MutexGuard<'_, Allocator> {
+        self.allocator
+            .as_ref()
+            .expect("allocator lives until drop")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Upload a mesh and its tightly packed RGBA8 texture. Upload is synchronous.
+    pub fn load_scene(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<SceneHandle, WindowError> {
+        if self.unusable {
+            return Err(WindowError::Unusable);
+        }
+        if self.needs_resize {
+            if let Err(e) = self.recreate() {
+                self.unusable = true;
+                return Err(e);
+            }
+        }
+        if self.render_pass == vk::RenderPass::null() {
+            return Err(WindowError::SurfaceUnavailable);
+        }
+        let gpu = unsafe {
+            Scene::new(
+                &self.device,
+                Arc::clone(self.allocator.as_ref().unwrap()),
+                self.queue,
+                self.queue_family_index,
+                self.render_pass,
+                vertices,
+                indices,
+                width,
+                height,
+                rgba,
+            )
+        }
+        .map_err(WindowError::Scene)?;
+        let handle = SceneHandle {
+            owner: self.owner,
+            index: self.scenes.len(),
+        };
+        self.scenes.push(SceneEntry {
+            vertices: vertices.to_vec(),
+            indices: indices.to_vec(),
+            width,
+            height,
+            rgba: rgba.to_vec(),
+            gpu: Some(gpu),
+        });
+        Ok(handle)
+    }
+    pub fn extent(&self) -> vk::Extent2D {
+        self.extent
+    }
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+    /// Mark the swapchain for recreation on the next redraw.
+    pub fn resize(&mut self) {
+        self.needs_resize = true;
+    }
+
+    fn destroy_swapchain(&mut self) {
+        drop(self.overlay.take());
+        for scene in &mut self.scenes {
+            drop(scene.gpu.take());
+        }
+        unsafe {
+            for framebuffer in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(framebuffer, None);
+            }
+            if self.render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.render_pass, None);
+                self.render_pass = vk::RenderPass::null();
+            }
+            if self.depth_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.depth_view, None);
+                self.depth_view = vk::ImageView::null();
+            }
+            if self.depth_image != vk::Image::null() {
+                self.device.destroy_image(self.depth_image, None);
+                self.depth_image = vk::Image::null();
+            }
+            if let Some(allocation) = self.depth_allocation.take() {
+                let _ = self
+                    .allocator
+                    .as_ref()
+                    .expect("allocator lives until drop")
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free(allocation);
+            }
+            for semaphore in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for view in self.views.drain(..) {
+                self.device.destroy_image_view(view, None);
+            }
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
+        }
+        self.images.clear();
+        self.extent = vk::Extent2D::default();
+        self.format = vk::Format::UNDEFINED;
+    }
+    fn recreate(&mut self) -> Result<(), WindowError> {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        let caps = unsafe {
+            self.state
+                .surface_loader
+                .get_physical_device_surface_capabilities(self.physical_device, self.state.surface)
+        }?;
+        // The surface can still be minimized after winit reports a nonzero size.
+        let Some(extent) = swapchain_extent(&caps, size) else {
+            return Ok(());
+        };
+        let formats = unsafe {
+            self.state
+                .surface_loader
+                .get_physical_device_surface_formats(self.physical_device, self.state.surface)
+        }?;
+        if formats.is_empty()
+            || !caps
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        {
+            return Err(WindowError::UnsupportedSurface);
+        }
+        let mut chosen = formats
+            .iter()
+            .copied()
+            .find(|f| {
+                f.format == vk::Format::B8G8R8A8_SRGB
+                    && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            })
+            .unwrap_or(formats[0]);
+        if chosen.format == vk::Format::UNDEFINED {
+            chosen.format = vk::Format::B8G8R8A8_UNORM;
+        }
+        let count = if caps.max_image_count == 0 {
+            caps.min_image_count.saturating_add(1)
+        } else {
+            caps.min_image_count
+                .saturating_add(1)
+                .min(caps.max_image_count)
+        };
+        let alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+        ]
+        .into_iter()
+        .find(|a| caps.supported_composite_alpha.contains(*a))
+        .ok_or(WindowError::UnsupportedSurface)?;
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(self.state.surface)
+            .min_image_count(count)
+            .image_format(chosen.format)
+            .image_color_space(chosen.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(alpha)
+            .present_mode(vk::PresentModeKHR::FIFO)
+            .clipped(true);
+        unsafe {
+            self.device.device_wait_idle()?;
+        }
+        self.destroy_swapchain();
+        self.swapchain = unsafe { self.swapchain_loader.create_swapchain(&info, None) }?;
+        self.images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain) }?;
+        for &image in &self.images {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(chosen.format)
+                .subresource_range(range);
+            self.views
+                .push(unsafe { self.device.create_image_view(&info, None) }?);
+            self.render_finished.push(unsafe {
+                self.device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }?);
+        }
+        let depth_format = vk::Format::D32_SFLOAT;
+        let properties = unsafe {
+            self.state
+                .instance
+                .get_physical_device_format_properties(self.physical_device, depth_format)
+        };
+        if !properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            return Err(WindowError::UnsupportedSurface);
+        }
+        let depth_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(depth_format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        self.depth_image = unsafe { self.device.create_image(&depth_info, None) }?;
+        let requirements = unsafe { self.device.get_image_memory_requirements(self.depth_image) };
+        self.depth_allocation = Some(
+            self.allocator
+                .as_ref()
+                .expect("allocator lives until drop")
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allocate(&AllocationCreateDesc {
+                    name: "window depth",
+                    requirements,
+                    location: MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                })
+                .map_err(WindowError::Allocation)?,
+        );
+        let allocation = self
+            .depth_allocation
+            .as_ref()
+            .expect("depth allocation exists");
+        unsafe {
+            self.device.bind_image_memory(
+                self.depth_image,
+                allocation.memory(),
+                allocation.offset(),
+            )
+        }?;
+        let depth_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .level_count(1)
+            .layer_count(1);
+        self.depth_view = unsafe {
+            self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(self.depth_image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(depth_format)
+                    .subresource_range(depth_range),
+                None,
+            )
+        }?;
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(chosen.format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            vk::AttachmentDescription::default()
+                .format(depth_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let color_refs = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let depth_ref = vk::AttachmentReference {
+            attachment: 1,
+            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        };
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs)
+            .depth_stencil_attachment(&depth_ref)];
+        let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS;
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let attachment_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(stages)
+                .dst_stage_mask(stages)
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(0)
+                .src_stage_mask(attachment_stages)
+                .dst_stage_mask(attachment_stages)
+                .src_access_mask(attachment_access)
+                .dst_access_mask(attachment_access)
+                .dependency_flags(vk::DependencyFlags::BY_REGION),
+        ];
+        self.render_pass = unsafe {
+            self.device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&attachments)
+                    .subpasses(&subpasses)
+                    .dependencies(&dependencies),
+                None,
+            )
+        }?;
+        self.overlay = Some(
+            unsafe { Overlay::new(&self.device, self.render_pass) }.map_err(WindowError::Scene)?,
+        );
+        for &view in &self.views {
+            let attachments = [view, self.depth_view];
+            let info = vk::FramebufferCreateInfo::default()
+                .render_pass(self.render_pass)
+                .attachments(&attachments)
+                .width(extent.width)
+                .height(extent.height)
+                .layers(1);
+            self.framebuffers
+                .push(unsafe { self.device.create_framebuffer(&info, None) }?);
+        }
+        for entry in &mut self.scenes {
+            entry.gpu = Some(
+                unsafe {
+                    Scene::new(
+                        &self.device,
+                        Arc::clone(self.allocator.as_ref().unwrap()),
+                        self.queue,
+                        self.queue_family_index,
+                        self.render_pass,
+                        &entry.vertices,
+                        &entry.indices,
+                        entry.width,
+                        entry.height,
+                        &entry.rgba,
+                    )
+                }
+                .map_err(WindowError::Scene)?,
+            );
+        }
+        self.extent = extent;
+        self.format = chosen.format;
+        self.needs_resize = false;
+        Ok(())
+    }
+    /// Clear and present one frame. A minimized window returns `Skipped`.
+    /// On an unrecoverable frame error, discard this device rather than retrying.
+    pub fn present_clear(&mut self, color: [f32; 4]) -> Result<FrameStatus, WindowError> {
+        self.present(color, &[])
+    }
+
+    /// Present all draws in order. Scene handles must belong to this window.
+    pub fn present(&mut self, color: [f32; 4], draws: &[Draw]) -> Result<FrameStatus, WindowError> {
+        self.present_cameras(
+            color,
+            &[CameraDraws {
+                clear_flags: 4,
+                background_color: color,
+                opaque: draws,
+                transparent: &[],
+            }],
+        )
+    }
+
+    /// Present camera layers in order. The frame starts with the supplied color and
+    /// zero depth; each camera then applies its Unity clear flags. Skybox uses its
+    /// background color as a fallback and must be diagnosed by the caller.
+    pub fn present_cameras(
+        &mut self,
+        color: [f32; 4],
+        cameras: &[CameraDraws<'_>],
+    ) -> Result<FrameStatus, WindowError> {
+        self.present_cameras_with_overlay(color, cameras, &[])
+    }
+
+    /// Present cameras followed by solid screen-space rectangles in slice order.
+    pub fn present_cameras_with_overlay(
+        &mut self,
+        color: [f32; 4],
+        cameras: &[CameraDraws<'_>],
+        overlay: &[OverlayRect],
+    ) -> Result<FrameStatus, WindowError> {
+        self.present_cameras_with_ui(color, cameras, overlay, &[])
+    }
+
+    pub fn present_cameras_with_ui(
+        &mut self,
+        color: [f32; 4],
+        cameras: &[CameraDraws<'_>],
+        overlay: &[OverlayRect],
+        images: &[crate::overlay::OverlayImage],
+    ) -> Result<FrameStatus, WindowError> {
+        if self.unusable {
+            return Err(WindowError::Unusable);
+        }
+        if images.iter().any(|image| {
+            image.texture.owner != self.owner || image.texture.index >= self.scenes.len()
+        }) {
+            return Err(WindowError::InvalidScene);
+        }
+        if let Some(camera) = cameras
+            .iter()
+            .find(|camera| !(1..=4).contains(&camera.clear_flags))
+        {
+            return Err(WindowError::InvalidCameraClearFlags(camera.clear_flags));
+        }
+        if cameras
+            .iter()
+            .flat_map(|camera| camera.opaque.iter().chain(camera.transparent.iter()))
+            .any(|draw| draw.scene.owner != self.owner || draw.scene.index >= self.scenes.len())
+        {
+            return Err(WindowError::InvalidScene);
+        }
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            self.needs_resize = true;
+            return Ok(FrameStatus::Skipped);
+        }
+        if self.needs_resize {
+            if let Err(e) = self.recreate() {
+                self.unusable = true;
+                return Err(e);
+            }
+        }
+        if self.needs_resize {
+            return Ok(FrameStatus::Skipped);
+        }
+        let result = self.present_inner(color, cameras, overlay, images);
+        if result.is_err() {
+            self.unusable = true;
+        }
+        result
+    }
+    fn present_inner(
+        &mut self,
+        color: [f32; 4],
+        cameras: &[CameraDraws<'_>],
+        overlay: &[OverlayRect],
+        images: &[crate::overlay::OverlayImage],
+    ) -> Result<FrameStatus, WindowError> {
+        unsafe {
+            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            let (index, suboptimal) = match self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                u64::MAX,
+                self.image_available,
+                vk::Fence::null(),
+            ) {
+                Ok(v) => v,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.needs_resize = true;
+                    return Ok(FrameStatus::Skipped);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            self.device
+                .reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                self.command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            // Reversed-Z clears the far plane to zero. A future depth pipeline must
+            // use GREATER or GREATER_OR_EQUAL and a reversed projection.
+            let clears = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue { float32: color },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 0.0,
+                        stencil: 0,
+                    },
+                },
+            ];
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(self.render_pass)
+                .framebuffer(self.framebuffers[index as usize])
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.extent,
+                })
+                .clear_values(&clears);
+            self.device
+                .cmd_begin_render_pass(self.command, &begin, vk::SubpassContents::INLINE);
+            self.device.cmd_set_viewport(
+                self.command,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.extent.width as f32,
+                    height: self.extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                self.command,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.extent,
+                }],
+            );
+            for camera in cameras {
+                let (attachments, count) =
+                    camera_clear_attachments(camera.clear_flags, camera.background_color);
+                {
+                    let rect = vk::ClearRect::default()
+                        .rect(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: self.extent,
+                        })
+                        .base_array_layer(0)
+                        .layer_count(1);
+                    let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                    let access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(access)
+                        .dst_access_mask(access);
+                    self.device.cmd_pipeline_barrier(
+                        self.command,
+                        stages,
+                        stages,
+                        vk::DependencyFlags::BY_REGION,
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                    if count != 0 {
+                        self.device.cmd_clear_attachments(
+                            self.command,
+                            &attachments[..count],
+                            &[rect],
+                        );
+                    }
+                    self.device.cmd_pipeline_barrier(
+                        self.command,
+                        stages,
+                        stages,
+                        vk::DependencyFlags::BY_REGION,
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                for (draws, transparent) in [(camera.opaque, false), (camera.transparent, true)] {
+                    for draw in draws {
+                        self.scenes[draw.scene.index]
+                            .gpu
+                            .as_ref()
+                            .expect("scene is recreated with swapchain")
+                            .draw_with_transparency(self.command, &draw.mvp, transparent);
+                    }
+                }
+            }
+            if !images.is_empty() {
+                self.overlay
+                    .as_ref()
+                    .expect("overlay is recreated with swapchain")
+                    .draw_images(self.command, self.extent, images, |handle| {
+                        self.scenes[handle.index]
+                            .gpu
+                            .as_ref()
+                            .expect("texture is recreated with swapchain")
+                            .texture_descriptor()
+                    });
+            }
+            if !overlay.is_empty() {
+                self.overlay
+                    .as_ref()
+                    .expect("overlay is recreated with swapchain")
+                    .draw(self.command, self.extent, overlay);
+            }
+            self.device.cmd_end_render_pass(self.command);
+            self.device.end_command_buffer(self.command)?;
+            let waits = [self.image_available];
+            let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let commands = [self.command];
+            let signals = [self.render_finished[index as usize]];
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&waits)
+                .wait_dst_stage_mask(&stages)
+                .command_buffers(&commands)
+                .signal_semaphores(&signals);
+            self.device.reset_fences(&[self.fence])?;
+            self.device
+                .queue_submit(self.queue, &[submit], self.fence)?;
+            let chains = [self.swapchain];
+            let indices = [index];
+            let present = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signals)
+                .swapchains(&chains)
+                .image_indices(&indices);
+            match self.swapchain_loader.queue_present(self.queue, &present) {
+                Ok(present_suboptimal) => {
+                    self.needs_resize = suboptimal || present_suboptimal;
+                    Ok(FrameStatus::Presented)
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.needs_resize = true;
+                    Ok(FrameStatus::Skipped)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+impl Drop for WindowDevice {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.destroy_swapchain();
+            if self.fence != vk::Fence::null() {
+                self.device.destroy_fence(self.fence, None);
+            }
+            if self.image_available != vk::Semaphore::null() {
+                self.device.destroy_semaphore(self.image_available, None);
+            }
+            if self.pool != vk::CommandPool::null() {
+                self.device.destroy_command_pool(self.pool, None);
+            }
+            drop(self.allocator.take());
+            self.device.destroy_device(None);
+        }
+    }
+}

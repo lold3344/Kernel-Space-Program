@@ -1,0 +1,11 @@
+[package]
+name = "ksp_client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ksp_assets = { path = "../ksp_assets" }
+ksp_render = { path = "../ksp_render" }
+ksp_launcher = { path = "../ksp_launcher" }
+winit = "0.30"
+fontdue = "0.9"

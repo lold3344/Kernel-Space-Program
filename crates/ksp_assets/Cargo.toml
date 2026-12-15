@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 yaml-rust2 = "0.13"
+png = "0.17"
