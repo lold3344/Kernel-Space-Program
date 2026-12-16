@@ -96,6 +96,42 @@ impl Vm {
         self.types.require(asm, typedef_rid)
     }
 
+    /// Zero/default value for a `!token` type (used by `initobj`).
+    fn default_value_of_token(&mut self, token: u32) -> Result<Value> {
+        let table = token_table(token)
+            .ok_or_else(|| Error::fmt_err(format!("bad initobj token 0x{token:08X}")))?;
+        let rid = token_rid(token);
+        match table {
+            TableId::TypeDef => {
+                // A typedef that is a value type resets to a zeroed struct;
+                // a reference type resets to null.
+                let rt = self.require_type(rid)?;
+                if rt.is_value_type {
+                    Ok(Value::ValueType(vec![Value::Null; rt.instance_fields.len()]))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            TableId::TypeRef => {
+                // External value types (System.Boolean etc.) reset to numeric
+                // zero; reference types reset to null.
+                let row = self.asm.md.typeref_row(&self.asm.pe, rid)?;
+                let fullname = format!("{}.{}", row.namespace, row.name);
+                let is_value = matches!(
+                    fullname.as_str(),
+                    "System.Boolean" | "System.Byte" | "System.SByte" | "System.Char"
+                        | "System.Int16" | "System.UInt16" | "System.Int32" | "System.UInt32"
+                        | "System.Int64" | "System.UInt64" | "System.Single" | "System.Double"
+                        | "System.IntPtr" | "System.UIntPtr" | "System.Decimal" | "System.DateTime"
+                );
+                Ok(if is_value { Value::I4(0) } else { Value::Null })
+            }
+            _ => Err(Error::fmt_err(format!(
+                "initobj token table {table:?} not a type"
+            ))),
+        }
+    }
+
     /// Allocate a managed string on the heap and return a reference to it.
     /// Convenience for host hooks that need to hand text back to managed code.
     pub fn new_string(&mut self, s: impl Into<String>) -> Value {
@@ -321,13 +357,13 @@ impl Vm {
                 // A MemberRef may point at a method of a TypeDef of *this*
                 // assembly when referenced via a TypeRef (e.g. call through a
                 // base class). Resolve it to an internal method when possible.
-                if let Some(td) = self.asm.find_typedef_by_fullname(&fullname) {
-                    if let Some(mrid) = self.asm.find_method_by_sig(td, &name, &sig)? {
-                        return Ok(CallResolution::Internal {
-                            method_rid: mrid,
-                            sig: Rc::new(sig),
-                        });
-                    }
+                if let Some(td) = self.asm.find_typedef_by_fullname(&fullname)
+                    && let Some(mrid) = self.asm.find_method_by_sig(td, &name, &sig)?
+                {
+                    return Ok(CallResolution::Internal {
+                        method_rid: mrid,
+                        sig: Rc::new(sig),
+                    });
                 }
                 Ok(CallResolution::External {
                     declaring_type: fullname,
@@ -1096,10 +1132,35 @@ impl Vm {
                 let v = pop!();
                 Ok(Control::Return(Some(v)))
             }
-            Jmp | Calli | Ldftn | Ldvirtftn => Err(Error::unsupported(format!(
+            Jmp | Calli | Ldvirtftn => Err(Error::unsupported(format!(
                 "{:?} not supported",
                 instr.op
             ))),
+            // `ldftn` yields a function pointer token the VM can `call` — the
+            // interpreter tracks it as an opaque native-int token, so a later
+            // `calli`/delegate path can resolve it back. `calli` itself is
+            // still unsupported, but the load no longer fails the method.
+            Ldftn => {
+                let Operand::Token(t) = instr.operand else {
+                    return Err(Error::fmt_err("ldftn without token"));
+                };
+                push!(Value::NativeInt(i64::from(t)));
+                Ok(Control::Continue)
+            }
+            // `initobj` zero-initialises the value at a managed pointer with
+            // the default value of the type named by its token.
+            Initobj => {
+                let Operand::Token(t) = instr.operand else {
+                    return Err(Error::fmt_err("initobj without token"));
+                };
+                let ptr = pop!();
+                let Value::ByRef(p) = ptr else {
+                    return Err(Error::runtime(format!("initobj on non-byref {ptr:?}")));
+                };
+                let zero = self.default_value_of_token(t)?;
+                self.write_byref(&p, zero)?;
+                Ok(Control::Continue)
+            }
 
             // ---- fields ----
             Ldsfld => {

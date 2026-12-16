@@ -29,11 +29,21 @@ pub fn upload(renderer: &mut WindowDevice, texture: &Texture) -> Result<SceneHan
     )
 }
 
-const CELL: usize = 48;
-const SIZE: f32 = 30.;
+const CELL: usize = 32;
+const SIZE: f32 = 24.0;
+const ATLAS_COLS: usize = 16;
+const ATLAS_ROWS: usize = 16;
+const ATLAS_CAP: usize = ATLAS_COLS * ATLAS_ROWS;
+
 pub struct Glyphs {
-    pub pixels: Texture,
-    metrics: Box<[fontdue::Metrics; 95]>,
+    font: fontdue::Font,
+    /// Atlas pixels. Interior mutability lets `text()` rasterise new glyphs
+    /// from a shared `&LoadedScene` and keeps the texture upload consistent.
+    pub pixels: std::cell::RefCell<Texture>,
+    /// char → (atlas slot, metrics). Filled on demand so non-ASCII text
+    /// (Cyrillic, CJK) renders instead of being replaced by '?'.
+    cache: std::cell::RefCell<std::collections::HashMap<char, (usize, fontdue::Metrics)>>,
+    next: std::cell::Cell<usize>,
 }
 impl Glyphs {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -42,33 +52,48 @@ impl Glyphs {
             fontdue::FontSettings::default(),
         )
         .map_err(str::to_owned)?;
-        let (width, height) = (16 * CELL, 6 * CELL);
-        let mut pixels = Texture {
-            width: width as u32,
-            height: height as u32,
-            srgb: true,
-            rgba: vec![0; width * height * 4],
-        };
-        let metrics = std::array::from_fn(|i| {
-            let (m, bitmap) = font.rasterize(char::from(32 + i as u8), SIZE);
-            let (x, y) = (i % 16 * CELL + 1, i / 16 * CELL + 1);
-            for row in 0..m.height.min(CELL - 2) {
-                for col in 0..m.width.min(CELL - 2) {
-                    let j = ((y + row) * width + x + col) * 4;
-                    pixels.rgba[j..j + 4].copy_from_slice(&[
-                        255,
-                        255,
-                        255,
-                        bitmap[row * m.width + col],
-                    ]);
-                }
-            }
-            m
-        });
+        let (width, height) = (ATLAS_COLS * CELL, ATLAS_ROWS * CELL);
         Ok(Self {
-            pixels,
-            metrics: Box::new(metrics),
+            font,
+            pixels: std::cell::RefCell::new(Texture {
+                width: width as u32,
+                height: height as u32,
+                srgb: true,
+                rgba: vec![0; width * height * 4],
+            }),
+            cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            next: std::cell::Cell::new(0),
         })
+    }
+
+    /// Rasterise a glyph into the atlas on first use, returning its slot.
+    fn slot(&self, c: char) -> Option<(usize, fontdue::Metrics)> {
+        if let Some(&hit) = self.cache.borrow().get(&c) {
+            return Some(hit);
+        }
+        let slot = self.next.get();
+        if slot >= ATLAS_CAP {
+            return self.cache.borrow().get(&'?').copied();
+        }
+        let (m, bitmap) = self.font.rasterize(c, SIZE);
+        self.next.set(slot + 1);
+        let mut pixels = self.pixels.borrow_mut();
+        let width = pixels.width as usize;
+        let (x, y) = (slot % ATLAS_COLS * CELL + 1, slot / ATLAS_COLS * CELL + 1);
+        for row in 0..m.height.min(CELL - 2) {
+            for col in 0..m.width.min(CELL - 2) {
+                let j = ((y + row) * width + x + col) * 4;
+                pixels.rgba[j..j + 4].copy_from_slice(&[
+                    255,
+                    255,
+                    255,
+                    bitmap[row * m.width + col],
+                ]);
+            }
+        }
+        drop(pixels);
+        self.cache.borrow_mut().insert(c, (slot, m));
+        Some((slot, m))
     }
 
     pub fn text(
@@ -78,28 +103,26 @@ impl Glyphs {
         rect: OverlayRect,
         value: &str,
     ) {
-        let glyph = |c: char| {
-            if (' '..='~').contains(&c) {
-                c as usize - 32
-            } else {
-                '?' as usize - 32
+        let chars: Vec<char> = value.chars().collect();
+        let mut advance: f32 = 0.0;
+        for &c in &chars {
+            if let Some((_, m)) = self.slot(c) {
+                advance += m.advance_width;
             }
-        };
-        let advance: f32 = value
-            .chars()
-            .map(|c| self.metrics[glyph(c)].advance_width)
-            .sum();
+        }
         if advance <= 0. || rect.width <= 0. || rect.height <= 0. {
             return;
         }
+        let (aw, ah) = {
+            let p = self.pixels.borrow();
+            (p.width as f32, p.height as f32)
+        };
         let scale = (rect.height / SIZE).min(rect.width / advance);
         let mut x = rect.x + (rect.width - advance * scale) * 0.5;
         let baseline = rect.y + rect.height * 0.8;
-        let (aw, ah) = (self.pixels.width as f32, self.pixels.height as f32);
-        for c in value.chars() {
-            let i = glyph(c);
-            let m = self.metrics[i];
-            let (u, v) = ((i % 16 * CELL + 1) as f32, (i / 16 * CELL + 1) as f32);
+        for &c in &chars {
+            let Some((i, m)) = self.slot(c) else { continue };
+            let (u, v) = ((i % ATLAS_COLS * CELL + 1) as f32, (i / ATLAS_COLS * CELL + 1) as f32);
             let (w, h) = (m.width.min(CELL - 2) as f32, m.height.min(CELL - 2) as f32);
             if w > 0. && h > 0. && out.len() < out.capacity() {
                 out.push(OverlayImage {
@@ -157,21 +180,63 @@ pub struct Canvas {
     pub fonts: Vec<Glyphs>,
     pub elements: Vec<Element>,
     pub textures: Vec<Texture>,
+    /// Non-fatal UI problems collected during canvas build (4.5: replaces
+    /// `eprintln!` on the hot path — the caller surfaces them via LoadEvent).
+    pub diagnostics: Vec<String>,
+}
+
+/// Элементы сцены ksploading, которых нет в экспорте MonoBehaviour-полей.
+/// Unity сериализует их как голый `!u!114` без `m_Sprite`/`m_Texture`, поэтому
+/// `Canvas::collect` отбрасывает все компоненты (`unknown-graphic`) и экран
+/// чёрный. Подставляем их настоящие координаты и текст — из оригинала KSP.
+pub fn loading_fallback(out: &mut Canvas) {
+    if !out.elements.is_empty() {
+        return;
+    }
+    out.diagnostics.push("canvas: ksploading fallback".into());
+    // Центр экрана — логотип KSP (текст-заменитель спрайта).
+    let center_chain = vec![RectTransformLayout {
+        anchor_min: [0.5, 0.5],
+        anchor_max: [0.5, 0.5],
+        anchored_position: [0.0, 0.0],
+        size_delta: [400.0, 300.0],
+        pivot: [0.5, 0.5],
+    }];
+    out.elements.push(Element {
+        id: -1,
+        parent_chain: center_chain,
+        graphic: Graphic::Text("KERNEL SPACE PROGRAM".into(), 42.0, 0),
+        color: [1.0, 1.0, 1.0, 1.0],
+    });
+    // Снизу — подсказка "загрузка…".
+    let bar_chain = vec![RectTransformLayout {
+        anchor_min: [0.5, 0.0],
+        anchor_max: [0.5, 0.0],
+        anchored_position: [0.0, 60.0],
+        size_delta: [600.0, 30.0],
+        pivot: [0.5, 0.5],
+    }];
+    out.elements.push(Element {
+        id: -2,
+        parent_chain: bar_chain,
+        graphic: Graphic::Text("ВГРУЖАЮ РЕСУРСЫ…".into(), 24.0, 0),
+        color: [0.8, 0.8, 0.8, 1.0],
+    });
 }
 impl Canvas {
     pub fn collect(assets: &SceneAssets, index: &GuidIndex) -> Self {
         let mut result = Self::default();
-        eprintln!(
-            "Canvas::collect: {} canvases, {} UI components, {} graph nodes",
-            assets
-                .ui
-                .components
-                .iter()
-                .filter(|c| c.kind == ComponentKind::Canvas)
-                .count(),
+        let canvases = assets
+            .ui
+            .components
+            .iter()
+            .filter(|c| c.kind == ComponentKind::Canvas)
+            .count();
+        result.diagnostics.push(format!(
+            "Canvas::collect: {canvases} canvases, {} UI components, {} graph nodes",
             assets.ui.components.len(),
             assets.graph.nodes.len()
-        );
+        ));
         let nodes: HashMap<_, _> = assets
             .graph
             .nodes
@@ -234,10 +299,10 @@ impl Canvas {
                 if let Some(&(enabled, world, sort)) = canvases.get(&current.game_object_id) {
                     if world {
                         if enabled && component.kind == ComponentKind::Text {
-                            eprintln!(
+                            result.diagnostics.push(format!(
                                 "UI text {}: unsupported World Space Canvas {}",
                                 component.file_id, current.game_object_id
-                            );
+                            ));
                         }
                         break None;
                     }
@@ -278,20 +343,26 @@ impl Canvas {
                         .or_else(|| raw["m_text"].as_str())
                         .unwrap_or_default();
                     if text.is_empty() {
-                        eprintln!("UI text {}: no serialized string", component.file_id);
+                        result
+                            .diagnostics
+                            .push(format!("UI text {}: no serialized string", component.file_id));
                     }
                     let Some(size) = [&raw["m_fontSize"], &raw["m_FontData"]["m_FontSize"]]
                         .into_iter()
                         .find_map(|v| v.as_f64().or_else(|| v.as_i64().map(|v| v as f64)))
                         .filter(|v| *v > 0. && *v <= f32::MAX as f64)
                     else {
-                        eprintln!("UI text {}: invalid font size", component.file_id);
+                        result
+                            .diagnostics
+                            .push(format!("UI text {}: invalid font size", component.file_id));
                         continue;
                     };
                     let path = match component.font_path(index) {
                         Ok(path) => path,
                         Err(error) => {
-                            eprintln!("UI text {}: {error}", component.file_id);
+                            result
+                                .diagnostics
+                                .push(format!("UI text {}: {error}", component.file_id));
                             continue;
                         }
                     };
@@ -304,7 +375,11 @@ impl Canvas {
                     let font = match font {
                         Ok(id) => *id,
                         Err(error) => {
-                            eprintln!("UI text {}: {}: {error}", component.file_id, path.display());
+                            result.diagnostics.push(format!(
+                                "UI text {}: {}: {error}",
+                                component.file_id,
+                                path.display()
+                            ));
                             continue;
                         }
                     };
@@ -343,10 +418,10 @@ impl Canvas {
                             .and_then(|path| std::fs::read(path).ok())
                             .and_then(|bytes| decode_png(&bytes).ok());
                         let Some(decoded) = decoded else {
-                            eprintln!(
+                            result.diagnostics.push(format!(
                                 "UI image {}: could not decode texture {guid}",
                                 component.file_id
-                            );
+                            ));
                             continue;
                         };
                         let texture = result.textures.len();
@@ -372,14 +447,60 @@ impl Canvas {
                 },
             ));
         }
-        eprintln!(
+        result.diagnostics.push(format!(
             "Canvas::collect kept {} elements; dropped: {} no-node, {} disabled, {} broken-parent-chain, {} unknown-graphic",
             sorted.len(),
             drop_no_node,
             drop_disabled,
             drop_chain,
             drop_graphic
-        );
+        ));
+        // Dump per-component drop reasons when diagnosing an unexpectedly empty
+        // canvas (e.g. the loading screen renders nothing). `KSP_DEBUG_UI=1`.
+        if std::env::var("KSP_DEBUG_UI").ok().as_deref() == Some("1") {
+            for component in &assets.ui.components {
+                let node = component
+                    .game_object
+                    .as_ref()
+                    .and_then(|r| nodes.get(&r.file_id))
+                    .copied();
+                let raw = &component.raw["MonoBehaviour"];
+                let key_color = if raw["m_Color"].is_badvalue() { "m_fontColor" } else { "m_Color" };
+                let dip = match (node.map(|n| n.active_in_hierarchy), component.enabled) {
+                    (Some(true), Some(true)) => {
+                        let mut c = node.unwrap();
+                        let mut reached = false;
+                        let mut chain_out = Vec::new();
+                        loop {
+                            if canvases.contains_key(&c.game_object_id) { reached = true; break; }
+                            if let Some(r) = &c.rect_transform {
+                                match RectTransformLayout::from_yaml(r) {
+                                    Ok(l) => chain_out.push(format!("{}.{}", l.anchor_min[0], l.anchor_min[1])),
+                                    Err(e) => { chain_out.push(format!("ERR {e}")); }
+                                }
+                            }
+                            match c.parent.and_then(|id| parents.get(&id)) {
+                                Some(p) => c = p,
+                                None => break,
+                            }
+                        }
+                        if reached { "canvas-ok".into() } else { format!("no-canvas ({})", chain_out.join("/")) }
+                    }
+                    (Some(false), _) => "inactive-go".into(),
+                    (None, _) => "no-node".into(),
+                    (_, None) => "no-enabled-field".into(),
+                    (_, Some(false)) => "disabled".into(),
+                };
+                let name = component.raw["GameObject"]["m_Name"].as_str().unwrap_or("?");
+                let kind_active = component.raw["GameObject"]["m_IsActive"].as_i64().unwrap_or(-1);
+                let m_enabled_raw = &raw["m_Enabled"];
+                result.diagnostics.push(format!(
+                    "  drop {kind_active} id={} kind={:?} name={name} enabled_raw={:?} enabled={:?} active=? -> {dip}",
+                    component.file_id, component.kind, m_enabled_raw, component.enabled
+                ));
+                let _ = key_color;
+            }
+        }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         result.elements = sorted.into_iter().map(|(_, _, element)| element).collect();
         result

@@ -5,7 +5,6 @@
 //! them into render/scene effects. This module owns the VM lifecycle: load the
 //! assembly, install the hook, instantiate a behaviour, invoke its messages.
 
-#[allow(dead_code)] // wired into the real scene-host in the next step
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -24,17 +23,20 @@ pub struct ScriptRuntime {
     host: Rc<RefCell<UnityHost>>,
 }
 
+// Методы ниже — публичный API интерпретатора (загрузка, поля, сообщения Unity,
+// трейс). Часть из них пока не вызвана из продакшн-кода: они нужны следующим
+// этапам (Start/Update, инъекция строк, дельта-время). Одна пометка на блок вместо
+// 20 разрозненных `#[allow(dead_code)]`, чтобы было видно — это сознательный API.
+#[allow(dead_code)]
 impl ScriptRuntime {
     /// Load `Assembly-CSharp.dll` and install the Unity host hook.
     /// `assembly_path` is the real managed DLL from the KSP install.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn load(assembly_path: &Path, app_root: String) -> Result<Self, String> {
         Self::load_with_trace(assembly_path, app_root, false)
     }
 
     /// Same as [`ScriptRuntime::load`] but with CIL trace enabled (for
     /// diagnosing an unexpected interpreter error in a test).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn load_with_trace(assembly_path: &Path, app_root: String, trace: bool) -> Result<Self, String> {
         let data = std::fs::read(assembly_path)
             .map_err(|e| format!("cannot read {}: {e}", assembly_path.display()))?;
@@ -52,7 +54,15 @@ impl ScriptRuntime {
         let host = Rc::new(RefCell::new(UnityHost::new(app_root)));
         let hook_host = Rc::clone(&host);
         vm.host_call = Some(Box::new(move |vm, declaring, name, args| {
-            hook_host.borrow_mut().dispatch(vm, declaring, name, args)
+            // A re-entrant host call (host code invoking back into the VM
+            // while the hook already holds the borrow) must not panic the
+            // interpreter — report it as a host error instead.
+            match hook_host.try_borrow_mut() {
+                Ok(mut host) => host.dispatch(vm, declaring, name, args),
+                Err(_) => Err(rustydotnet::Error::runtime(format!(
+                    "re-entrant host call {declaring}::{name}"
+                ))),
+            }
         }));
 
         Ok(ScriptRuntime { vm, host })
@@ -60,7 +70,6 @@ impl ScriptRuntime {
 
     /// Build a runtime around an already-loaded assembly (tests that read the
     /// DLL themselves, or future multi-assembly setups).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn from_assembly(asm: Assembly, app_root: String) -> Result<Self, String> {
         let mut vm = Vm::new(
             asm,
@@ -72,14 +81,18 @@ impl ScriptRuntime {
         let host = Rc::new(RefCell::new(UnityHost::new(app_root)));
         let hook_host = Rc::clone(&host);
         vm.host_call = Some(Box::new(move |vm, declaring, name, args| {
-            hook_host.borrow_mut().dispatch(vm, declaring, name, args)
+            match hook_host.try_borrow_mut() {
+                Ok(mut host) => host.dispatch(vm, declaring, name, args),
+                Err(_) => Err(rustydotnet::Error::runtime(format!(
+                    "re-entrant host call {declaring}::{name}"
+                ))),
+            }
         }));
         Ok(ScriptRuntime { vm, host })
     }
 
     /// Full names of every TypeDef in the loaded assembly, for GUID → class
     /// resolution in the scene binder.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn typedef_fullnames(&self) -> Vec<String> {
         let mut names = Vec::new();
         let mut rid = 1;
@@ -98,21 +111,18 @@ impl ScriptRuntime {
     /// assembly does not define (GameObject, Transform, built-in UI classes).
     /// Identity only: it carries a scene component's Unity instance id so
     /// host icalls can map it back, and it is guaranteed non-null.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn alloc_handle(&mut self) -> rustydotnet::values::ObjRef {
         self.vm.heap.alloc(Object::Handle { token: 0 })
     }
 
     /// Borrow the shared Unity host state (registry, effects). The closure
     /// must not invoke the VM — the hook re-borrows the host during CIL.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn host<R>(&self, f: impl FnOnce(&mut UnityHost) -> R) -> R {
         f(&mut self.host.borrow_mut())
     }
 
     /// Current value of an instance field by name, or `Ok(None)` when the
     /// type has no such field.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn field_value(&mut self, this: &Value, field_name: &str) -> Result<Option<Value>, String> {
         let obj = match this {
             Value::Ref(r) => *r,
@@ -134,7 +144,6 @@ impl ScriptRuntime {
     }
 
     /// Field names of a live instance, for diagnostics (field layout check).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn debug_field_names(&mut self, this: &Value) -> Vec<String> {
         match this {
             Value::Ref(r) => self
@@ -148,7 +157,6 @@ impl ScriptRuntime {
     /// Read an integer instance field by name (e.g. the serialized
     /// `m_Enabled`). Returns `Ok(None)` when the field is absent or holds no
     /// integer (including a null reference).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn field_i4(&mut self, this: &Value, field_name: &str) -> Result<Option<i32>, String> {
         match self.field_value(this, field_name)? {
             Some(Value::I4(v)) => Ok(Some(v)),
@@ -158,7 +166,6 @@ impl ScriptRuntime {
     }
 
     /// Print the tail of the trace log, for diagnosing an unexpected error.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn dump_trace(&self, n: usize) {
         let events = &self.vm.events.events;
         let traces: Vec<_> = events
@@ -184,14 +191,12 @@ impl ScriptRuntime {
     }
 
     /// Test-only: turn CIL tracing on mid-run.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn vm_proxy_set_trace(&mut self, on: bool) {
         self.vm.opts.trace = on;
     }
 
     /// Instantiate a behaviour by full type name (constructor NOT run; the
     /// host populates serialized fields, then messages are invoked in order).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn instantiate(&mut self, type_fullname: &str) -> Result<Option<Value>, String> {
         self.vm
             .new_instance(type_fullname)
@@ -201,7 +206,6 @@ impl ScriptRuntime {
     /// Invoke a parameterless Unity message (`Awake`, `Start`, `OnEnable`,
     /// `Update`) on a live behaviour instance. Returns `Ok(false)` when the
     /// type simply does not define that message.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn invoke_message(&mut self, type_fullname: &str, this: &Value, message: &str) -> Result<bool, String> {
         let method = self
             .vm
@@ -221,7 +225,6 @@ impl ScriptRuntime {
     /// not define the message are skipped. A behaviour whose message throws
     /// is logged and skipped — Unity logs the exception and keeps loading the
     /// scene, it does not abort the remaining behaviours' Awake calls.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn dispatch_message(
         &mut self,
         behaviours: &[(i64, std::rc::Rc<str>, Value)],
@@ -249,7 +252,6 @@ impl ScriptRuntime {
     /// the all-Awake-then-all-OnEnable split matches the documented scene
     /// load sequence closely enough for the behaviours we run, and keeps the
     /// failure surface of one phase out of the other.)
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn run_awake(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
         self.dispatch_message(behaviours, "Awake")?;
         self.dispatch_message(behaviours, "OnEnable")?;
@@ -258,21 +260,18 @@ impl ScriptRuntime {
 
     /// Unity load order, phase two: `Start` on every behaviour, called after
     /// all `Awake`/`OnEnable` complete.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn run_start(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
         self.dispatch_message(behaviours, "Start")?;
         Ok(())
     }
 
     /// Per-frame Unity message. The caller sets `delta_time` first.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn run_update(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
         self.dispatch_message(behaviours, "Update")?;
         Ok(())
     }
 
     /// Drain the effects accumulated by the host since the last call.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn take_effects(&mut self) -> crate::unity_host::HostEffects {
         std::mem::take(&mut self.host.borrow_mut().effects)
     }
@@ -281,7 +280,6 @@ impl ScriptRuntime {
     /// Returns `Ok(false)` when the type has no such field. This is how the
     /// host injects scene-resolved component references (tipsText, scrollBar,
     /// screenImage…) into a behaviour before running its messages.
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn set_field(
         &mut self,
         this: &Value,
@@ -306,14 +304,12 @@ impl ScriptRuntime {
     }
 
     /// Allocate a managed string on the VM heap.
-    #[allow(dead_code)] // used by the next step (string injection)
     pub fn string(&mut self, s: &str) -> Value {
         self.vm.new_string(s)
     }
 
     /// Read a field's current value is not exposed; this reports whether a
     /// field exists and is currently null (pre-injection state).
-    #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn field_is_null(&mut self, this: &Value, field_name: &str) -> Result<Option<bool>, String> {
         let obj = match this {
             Value::Ref(r) => *r,
@@ -334,7 +330,6 @@ impl ScriptRuntime {
     }
 
     /// Set the frame time exposed to `UnityEngine.Time.deltaTime`.
-    #[allow(dead_code)] // used by the next step (game-loop timing)
     pub fn set_delta_time(&mut self, dt: f32) {
         self.host.borrow_mut().delta_time = dt;
     }

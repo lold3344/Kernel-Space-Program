@@ -322,7 +322,8 @@ mod tests {
 
     #[test]
     fn original_menu_materials_when_available() {
-        let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let Some(root) = crate::install_root() else { return };
+        let root = root.join("Assets");
         let Ok(input) = std::fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };

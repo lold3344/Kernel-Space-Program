@@ -28,9 +28,15 @@ fn number(y: &Yaml, name: &str) -> Result<usize, String> {
 }
 
 fn hex(y: &Yaml, name: &str) -> Result<Vec<u8>, String> {
-    let text = y[name]
-        .as_str()
-        .ok_or_else(|| format!("missing hex {name}"))?;
+    // 3.2: a pure-digit hex blob (`000102`) parses as Yaml::Integer, not a
+    // string, because single quotes are that YAML version's hex marker. Recover
+    // the digits from the integer so a mesh never silently fails to decode based
+    // on whether its first byte happens to be a letter or a number.
+    let text = match &y[name] {
+        Yaml::String(s) => s.clone(),
+        Yaml::Integer(n) => n.to_string(),
+        _ => return Err(format!("missing hex {name}")),
+    };
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return Err(format!("invalid hex {name}"));
     }
@@ -297,13 +303,14 @@ mod tests {
 
     #[test]
     fn real_mixed_format_meshes_when_available() {
-        let root = "C:/MGames/In Development/Kerbal Space Program/Assets/Mesh";
+        let Some(root) = crate::install_root() else { return };
+        let root = root.join("Assets/Mesh");
         for name in [
             "arm_r_pivotA01_7.asset",
             "Antena.001.asset",
             "coronamesh.asset",
         ] {
-            let Ok(input) = std::fs::read_to_string(format!("{root}/{name}")) else {
+            let Ok(input) = std::fs::read_to_string(root.join(name)) else {
                 continue;
             };
             let mesh = decode(&input).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -315,8 +322,9 @@ mod tests {
 
     #[test]
     fn real_mesh_when_available() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/Mesh/GeoSphere1000mSphereMapped_0.asset";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = crate::install_root() else { return };
+        let path = root.join("Assets/Mesh/GeoSphere1000mSphereMapped_0.asset");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let m = decode(&input).unwrap();

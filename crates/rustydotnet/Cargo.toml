@@ -1,9 +1,12 @@
 [package]
 name = "rustydotnet"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "An experimental .NET (CLR/CIL) interpreter written in pure Rust"
 license = "MIT"
+
+[lints]
+workspace = true
 
 [lib]
 name = "rustydotnet"

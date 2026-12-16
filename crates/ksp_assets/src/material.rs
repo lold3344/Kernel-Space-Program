@@ -225,12 +225,12 @@ mod tests {
 
     #[test]
     fn original_material_when_available() {
-        let path =
-            "C:/MGames/In Development/Kerbal Space Program/Assets/Material/MunScaledSpace.mat";
-        if !std::path::Path::new(path).is_file() {
+        let Some(root) = crate::install_root() else { return };
+        let path = root.join("Assets/Material/MunScaledSpace.mat");
+        if !path.is_file() {
             return;
         }
-        let m = parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let m = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(m.name, "MunScaledSpace");
         assert_eq!(
             m.textures["_MainTex"].texture.guid.as_deref(),

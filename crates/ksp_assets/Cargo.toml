@@ -3,6 +3,9 @@ name = "ksp_assets"
 version = "0.1.0"
 edition = "2024"
 
+[lints]
+workspace = true
+
 [dependencies]
 yaml-rust2 = "0.13"
 png = "0.17"

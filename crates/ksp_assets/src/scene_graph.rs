@@ -791,8 +791,9 @@ mod tests {
 
     #[test]
     fn original_loading_camera_when_available() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/_Scenes/ksploading.unity";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = crate::install_root() else { return };
+        let path = root.join("Assets/_Scenes/ksploading.unity");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
@@ -813,8 +814,9 @@ mod tests {
 
     #[test]
     fn original_menu_hierarchy_when_available() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/_Scenes/kspMainMenu.unity";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = crate::install_root() else { return };
+        let path = root.join("Assets/_Scenes/kspMainMenu.unity");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();

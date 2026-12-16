@@ -1,0 +1,5 @@
+# Consistent formatting for every member crate.
+edition = "2024"
+newline_style = "Windows"
+use_field_init_shorthand = true
+use_try_shorthand = true

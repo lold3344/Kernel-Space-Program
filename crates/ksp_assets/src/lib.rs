@@ -6,12 +6,24 @@ pub mod guid;
 pub mod material;
 pub mod mesh;
 pub mod prefab;
-pub mod prefab_spawn;
 pub mod scene_graph;
 pub mod scene_meshes;
 pub mod texture;
 pub mod ui;
 pub mod unity;
+
+/// Корень ассетов KSP для тестов, читающих реальные файлы. Берётся из
+/// `KSP_DIR`; при отсутствии — из стандартного AssetRipper-экспорта. Возвращает
+/// `Some` только если каталог существует; `None` сообщает тесту, что реальных
+/// данных нет на этой машине (тест помечается `ignored`, а не падает молча).
+pub fn install_root() -> Option<std::path::PathBuf> {
+    let root = std::env::var("KSP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from("C:/MGames/In Development/Kerbal Space Program")
+        });
+    std::path::Path::new(&root).is_dir().then_some(root)
+}
 
 pub struct SceneAssets {
     pub documents: unity::Scene,

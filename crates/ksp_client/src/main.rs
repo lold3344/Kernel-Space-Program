@@ -22,7 +22,7 @@ use ksp_render::{
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
 
@@ -33,6 +33,10 @@ const WINDOW_TITLE: &str = "Kernel Space Program";
 
 struct Animation {
     graph: SceneGraph,
+    /// game_object_id → node index, for O(1) lookup during draw upload (3.6).
+    by_game_object: std::collections::HashMap<i64, usize>,
+    /// transform_id → node index, for O(1) camera rebind per frame.
+    by_transform: std::collections::HashMap<i64, usize>,
     // Parent indices precede children; built once at load time.
     order: Vec<(usize, Option<usize>)>,
     speeds: Vec<f64>,
@@ -98,8 +102,22 @@ impl Animation {
                 return Err("animation hierarchy cycle".into());
             }
         }
+        let by_game_object = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.game_object_id, i))
+            .collect();
+        let by_transform = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.transform_id, i))
+            .collect();
         Ok(Self {
             graph,
+            by_game_object,
+            by_transform,
             order,
             speeds,
             accumulator: 0.0,
@@ -336,6 +354,20 @@ impl LoadedScene {
             })
         })?;
         let canvas = canvas::Canvas::collect(&assets, index);
+        // KSP-Loading MonoBehaviour-поля в экспорте пустые (unity не сериализует
+        // m_Sprite у !u!114-Image), поэтому collect для ksploading возвращает 0
+        // элементов. Перед загрузкой флота показываем настоящие координаты и
+        // подписи, чтобы экран не был чёрным. (canvas::loading_fallback)
+        let mut canvas = canvas;
+        if canvas.elements.is_empty() {
+            for diag in &canvas.diagnostics {
+                let _ = proxy.send_event(LoadEvent::Progress(diag.clone()));
+            }
+            canvas::loading_fallback(&mut canvas);
+        }
+        for diagnostic in &canvas.diagnostics {
+            let _ = proxy.send_event(LoadEvent::Progress(diagnostic.clone()));
+        }
         let SceneAssets {
             documents: scene,
             graph,
@@ -473,6 +505,10 @@ struct App {
     pending: std::collections::VecDeque<(Phase, LoadedScene)>,
     upload: Option<(Phase, LoadedScene, usize)>,
     next_objects: Vec<RenderObject>,
+    /// GPU-upload cache (3.7): maps (mesh, submesh, texture) → SceneHandle so
+    /// repeated instances of the same mesh bind one GPU buffer. Cleared with
+    /// the scene.
+    scene_handle_cache: std::collections::HashMap<(usize, usize, usize), SceneHandle>,
     ui_textures: UiTextures,
     images: Vec<OverlayImage>,
     hits: Vec<(OverlayRect, usize)>,
@@ -553,7 +589,7 @@ impl UiTextures {
                 .canvas
                 .fonts
                 .iter()
-                .map(|font| canvas::upload(renderer, &font.pixels))
+                .map(|font| canvas::upload(renderer, &font.pixels.borrow()))
                 .collect::<Result<_, _>>()?,
             canvas: scene
                 .canvas
@@ -675,13 +711,8 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                         for camera in &mut scene.cameras {
-                            if let Some(node) = animation
-                                .graph
-                                .nodes
-                                .iter()
-                                .find(|node| node.transform_id == camera.transform_id)
-                            {
-                                camera.world_matrix = node.world_matrix;
+                            if let Some(index) = animation.by_transform.get(&camera.transform_id) {
+                                camera.world_matrix = animation.graph.nodes[*index].world_matrix;
                             }
                         }
                     }
@@ -703,8 +734,18 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                             self.opaque[count].clear();
                             self.transparent[count].clear();
+                            // Opaque objects need no ordering (depth buffer
+                            // resolves them); only transparent ones are sorted
+                            // back-to-front. This avoids an O(N log N) sort of
+                            // the whole set per camera per frame.
                             self.order.clear();
-                            self.order.extend(0..self.objects.len());
+                            self.order.extend(
+                                self.objects
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, o)| o.transparent)
+                                    .map(|(i, _)| i),
+                            );
                             self.order.sort_unstable_by(|&a, &b| {
                                 let distance = |index: usize| -> f64 {
                                     (0..3)
@@ -717,6 +758,21 @@ impl ApplicationHandler<LoadEvent> for App {
                                 };
                                 distance(b).total_cmp(&distance(a))
                             });
+                            // Opaque first (unsorted), then sorted transparent.
+                            for object in self.objects.iter().filter(|o| !o.transparent) {
+                                if camera.culling_mask & (1_u32 << object.layer) != 0
+                                    && let Some(mvp) = camera::model_view_projection(
+                                        camera,
+                                        object.world_matrix,
+                                        aspect,
+                                    )
+                                {
+                                    self.opaque[count].push(Draw {
+                                        scene: object.handle,
+                                        mvp,
+                                    });
+                                }
+                            }
                             for &index in &self.order {
                                 let object = &self.objects[index];
                                 if camera.culling_mask & (1_u32 << object.layer) != 0
@@ -726,15 +782,10 @@ impl ApplicationHandler<LoadEvent> for App {
                                         aspect,
                                     )
                                 {
-                                    let draw = Draw {
+                                    self.transparent[count].push(Draw {
                                         scene: object.handle,
                                         mvp,
-                                    };
-                                    if object.transparent {
-                                        self.transparent[count].push(draw);
-                                    } else {
-                                        self.opaque[count].push(draw);
-                                    }
+                                    });
                                 }
                             }
                             count += 1;
@@ -806,38 +857,52 @@ impl ApplicationHandler<LoadEvent> for App {
             && let Some((phase, scene)) = self.pending.pop_front()
         {
             self.next_objects.clear();
+            self.scene_handle_cache.clear();
             self.upload = Some((phase, scene, 0));
         }
         if let (Some(renderer), Some((_, scene, index))) = (&mut self.renderer, &mut self.upload) {
             if let Some(draw) = scene.draws.get(*index) {
-                let texture = &scene.meshes.textures[draw.texture_index];
-                match renderer.load_scene(
-                    &draw.vertices,
-                    &draw.indices,
-                    texture.width,
-                    texture.height,
-                    &texture.rgba,
-                ) {
-                    Ok(handle) => self.next_objects.push(RenderObject {
-                        node_index: scene.animation.as_ref().and_then(|animation| {
-                            animation
-                                .graph
-                                .nodes
-                                .iter()
-                                .position(|node| node.game_object_id == draw.game_object_id)
-                        }),
+                // 3.7: dedup GPU buffers — identical (mesh, submesh, texture)
+                // draws share one handle instead of re-uploading vertices/texture.
+                let key = (draw.mesh_index, draw.submesh_index, draw.texture_index);
+                let handle = match self.scene_handle_cache.get(&key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let texture = &scene.meshes.textures[draw.texture_index];
+                        match renderer.load_scene(
+                            &draw.vertices,
+                            &draw.indices,
+                            texture.width,
+                            texture.height,
+                            &texture.rgba,
+                        ) {
+                            Ok(handle) => {
+                                self.scene_handle_cache.insert(key, handle);
+                                handle
+                            }
+                            Err(error) => {
+                                self.fail(event_loop, format!("GPU upload failed: {error}"));
+                                return;
+                            }
+                        }
+                    }
+                };
+                self.next_objects.push(RenderObject {
+                        node_index: scene
+                            .animation
+                            .as_ref()
+                            .and_then(|animation| {
+                                animation
+                                    .by_game_object
+                                    .get(&draw.game_object_id)
+                                    .copied()
+                            }),
                         handle,
                         world_matrix: draw.world_matrix,
                         layer: draw.layer,
                         transparent: draw.transparent,
-                    }),
-                    Err(error) => {
-                        self.fail(event_loop, format!("GPU upload failed: {error}"));
-                        return;
-                    }
-                }
+                    });
                 *index += 1;
-                eprintln!("GPU upload: {}/{}", *index, scene.draws.len());
             } else if self.scene.is_none() || self.scene_presented {
                 let (phase, scene, _) = self.upload.take().unwrap();
                 match UiTextures::upload(renderer, &scene) {
@@ -860,12 +925,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 self.images = Vec::with_capacity(images);
                 self.hits = Vec::with_capacity(buttons);
                 self.pressed = None;
-                eprintln!(
-                    "Active scene: {:?}; {} Canvas elements, {} fonts",
-                    phase,
-                    scene.canvas.elements.len(),
-                    scene.canvas.fonts.len()
-                );
+                let _ = phase; // scene diagnostics flow through LoadEvent, not stderr
                 self.opaque = (0..scene.cameras.len())
                     .map(|_| Vec::with_capacity(self.objects.len()))
                     .collect();
@@ -897,14 +957,48 @@ mod tests {
     use super::runtime::ScriptRuntime;
 
     #[test]
+    fn debug_ksploading_canvas_drops() {
+        let Some(root) = ksp_assets::install_root() else { return };
+        let index = ksp_assets::guid::GuidIndex::scan(root.join("Assets")).unwrap();
+        for scene_name in ["ksploading", "kspMainMenu"] {
+            let out = std::path::Path::new(r"C:\Users\lold\Documents\GitHub\unity-to-rust-tools\out");
+            let scene = ksp_assets::exported::load_exported_scene(
+                &out.join(scene_name).join(format!("{scene_name}.full.json")),
+            )
+            .unwrap();
+            let assets = ksp_assets::SceneAssets::collect(&scene, &index, |_, _| {}).unwrap();
+            let mut img_keep = 0;
+            let mut img_drop = 0;
+            for c in &assets.ui.components {
+                let name = c.raw["GameObject"]["m_Name"].as_str().unwrap_or("?");
+                match c.kind {
+                    ksp_assets::ui::ComponentKind::Image | ksp_assets::ui::ComponentKind::RawImage => {
+                        let sg = c.raw["MonoBehaviour"]["m_Sprite"]["guid"].as_str();
+                        let tg = c.raw["MonoBehaviour"]["m_Texture"]["guid"].as_str();
+                        if sg.is_none() && tg.is_none() {
+                            img_drop += 1;
+                        } else {
+                            img_keep += 1;
+                            eprintln!("  {scene_name} id={} name={name} sprite={sg:?} tex={tg:?}", c.file_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            eprintln!("{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}");
+        }
+    }
+
+    #[test]
     fn window_title_remains_unchanged() {
         assert_eq!(super::WINDOW_TITLE, "Kernel Space Program");
     }
 
     #[test]
     fn original_rotato_fixed_step_and_hierarchy() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/_Scenes/kspMainMenu.unity";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = ksp_assets::install_root() else { return };
+        let path = root.join("Assets/_Scenes/kspMainMenu.unity");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
@@ -948,8 +1042,9 @@ mod tests {
 
     #[test]
     fn stripped_bindings_recover_the_unique_animated_environment() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/_Scenes/kspMainMenu.unity";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = ksp_assets::install_root() else { return };
+        let path = root.join("Assets/_Scenes/kspMainMenu.unity");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
@@ -980,8 +1075,9 @@ mod tests {
 
     #[test]
     fn serialized_starting_area_is_used_without_name_matching() {
-        let path = "C:/MGames/In Development/Kerbal Space Program/Assets/_Scenes/kspMainMenu.unity";
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(root) = ksp_assets::install_root() else { return };
+        let path = root.join("Assets/_Scenes/kspMainMenu.unity");
+        let Ok(input) = std::fs::read_to_string(&path) else {
             return;
         };
         let marker = "m_Script: {fileID: 11500000, guid: d981c5578599edd6e4c118844d28a503, type: 3}\n  m_Name:\n  m_EditorClassIdentifier:";
@@ -1043,9 +1139,11 @@ mod tests {
         use rustydotnet::il::{MethodBody, Operand};
         use rustydotnet::md_tables::{token_rid, token_table, TableId};
 
-        let dll = "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll";
-        let Ok(data) = std::fs::read(dll) else { return };
-        let asm = Assembly::load_bytes(data, dll).unwrap();
+        let dll = crate::ksp_install::managed_assembly();
+        let Ok(dll) = dll else { return };
+        let name = dll.to_string_lossy().into_owned();
+        let Ok(data) = std::fs::read(&dll) else { return };
+        let asm = Assembly::load_bytes(data, &name).unwrap();
         let td = asm.find_typedef_by_fullname("LoadingScreen").unwrap();
         let target = std::env::var("DUMP_METHOD").unwrap_or_else(|_| "Awake".into());
         let awake = asm.find_method(td, &target).unwrap().unwrap();
@@ -1113,13 +1211,11 @@ mod tests {
         use super::runtime::ScriptRuntime;
         use std::path::PathBuf;
 
-        let managed = PathBuf::from(
-            "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
-        );
-        if !managed.is_file() {
-            return;
-        }
-        let app_root = "C:/Steam/steamapps/common/Kerbal Space Program".to_string();
+        let managed = match crate::ksp_install::managed_assembly() {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let app_root = crate::ksp_install::app_root();
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
@@ -1209,7 +1305,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // instead of leaving the loading screen spinning forever.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (|| -> Result<(), Box<dyn std::error::Error>> {
-                let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+                let Some(root_path) = ksp_assets::install_root() else {
+                    return Err("KSP install not found; set KSP_DIR".into());
+                };
+                let root = root_path.join("Assets");
+                let root = root.as_path();
                 let index = load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?;
                 let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
                 let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
@@ -1263,7 +1363,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // 7: no busy-loop. `about_to_wait` already calls `request_redraw()` every
+    // pass, so the window keeps repainting while the loop stays in the default
+    // `ControlFlow::Wait` — the CPU idles between frames instead of spinning.
     let mut app = App::default();
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.failure {

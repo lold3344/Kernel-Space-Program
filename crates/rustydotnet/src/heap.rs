@@ -58,11 +58,17 @@ pub struct Heap {
     objects: Vec<Option<Object>>, // index 0 == null
 }
 
-impl Heap {
-    pub fn new() -> Self {
+impl Default for Heap {
+    fn default() -> Self {
         Heap {
             objects: vec![None], // slot 0 is null
         }
+    }
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn alloc(&mut self, obj: Object) -> ObjRef {

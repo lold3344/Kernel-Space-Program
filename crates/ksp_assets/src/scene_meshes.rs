@@ -61,6 +61,7 @@ impl SceneMeshes {
         let mut loaded: HashMap<(PathBuf, i64), usize> = HashMap::new();
         let mut loaded_materials = HashMap::new();
         let mut loaded_textures = HashMap::new();
+        let mut tinted_textures = HashMap::new();
         for node in &graph.nodes {
             if active_only && !node.active_in_hierarchy {
                 continue;
@@ -115,6 +116,7 @@ impl SceneMeshes {
                                     &mut output,
                                     &mut loaded_materials,
                                     &mut loaded_textures,
+                                    &mut tinted_textures,
                                 ) {
                                     Ok(value) => Some(value),
                                     Err(message) => {
@@ -162,6 +164,7 @@ fn load_material(
     output: &mut SceneMeshes,
     materials: &mut HashMap<(PathBuf, i64), usize>,
     textures: &mut HashMap<PathBuf, usize>,
+    tinted: &mut HashMap<(Option<usize>, [u64; 4]), usize>,
 ) -> Result<usize, String> {
     let guid = reference
         .guid
@@ -237,32 +240,47 @@ fn load_material(
     let tint = material.colors.get("_Color").copied().unwrap_or([1.0; 4]);
     let needs_tint = tint != [1.0; 4];
     if diffuse_texture.is_none() || needs_tint {
-        let source = diffuse_texture.map(|id| &output.textures[id]);
-        let mut texture = source
-            .map(|t| crate::texture::Texture {
-                width: t.width,
-                height: t.height,
-                rgba: t.rgba.clone(),
-                srgb: t.srgb,
-            })
-            .unwrap_or(crate::texture::Texture {
-                width: 1,
-                height: 1,
-                rgba: vec![255; 4],
-                srgb: false,
-            });
-        for pixel in texture.rgba.chunks_exact_mut(4) {
-            for channel in 0..4 {
-                let factor = if channel == 3 && !transparent {
-                    1.0
-                } else {
-                    tint[channel].clamp(0.0, 1.0)
-                };
-                pixel[channel] = (f64::from(pixel[channel]) * factor).round() as u8;
+        // Cache the tinted texture by (source, quantised tint) so identical
+        // materials share one RGBA copy instead of cloning per material.
+        let tint_key = [
+            tint[0].to_bits(),
+            tint[1].to_bits(),
+            tint[2].to_bits(),
+            tint[3].to_bits(),
+        ];
+        let cache_key = (diffuse_texture, tint_key);
+        if let Some(&cached) = tinted.get(&cache_key) {
+            diffuse_texture = Some(cached);
+        } else {
+            let source = diffuse_texture.map(|id| &output.textures[id]);
+            let mut texture = source
+                .map(|t| crate::texture::Texture {
+                    width: t.width,
+                    height: t.height,
+                    rgba: t.rgba.clone(),
+                    srgb: t.srgb,
+                })
+                .unwrap_or(crate::texture::Texture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                    srgb: false,
+                });
+            for pixel in texture.rgba.chunks_exact_mut(4) {
+                for channel in 0..4 {
+                    let factor = if channel == 3 && !transparent {
+                        1.0
+                    } else {
+                        tint[channel].clamp(0.0, 1.0)
+                    };
+                    pixel[channel] = (f64::from(pixel[channel]) * factor).round() as u8;
+                }
             }
+            let id = output.textures.len();
+            output.textures.push(texture);
+            tinted.insert(cache_key, id);
+            diffuse_texture = Some(id);
         }
-        diffuse_texture = Some(output.textures.len());
-        output.textures.push(texture);
     }
     let id = output.materials.len();
     output.materials.push(SceneMaterial {
@@ -303,7 +321,8 @@ mod tests {
 
     #[test]
     fn inspect_orbit_materials() {
-        let root = std::path::Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let Some(root) = crate::install_root() else { return };
+        let root = root.join("Assets"); let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };
@@ -346,7 +365,8 @@ mod tests {
 
     #[test]
     fn original_menu_logo_mesh_when_available() {
-        let root = std::path::Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let Some(root) = crate::install_root() else { return };
+        let root = root.join("Assets"); let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };
@@ -366,7 +386,8 @@ mod tests {
 
     #[test]
     fn original_menu_links_mun_mesh_when_available() {
-        let root = std::path::Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let Some(root) = crate::install_root() else { return };
+        let root = root.join("Assets"); let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };

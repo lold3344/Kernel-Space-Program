@@ -15,7 +15,6 @@
 //! as null/empty — a diagnostic records exactly what was skipped.
 
 // Production wiring into the scene host is a later stage; exercised by tests.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -336,19 +335,17 @@ mod tests {
     const TRANSFORM: &str = "--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n  m_LocalPosition: {x: 0, y: 0, z: 0}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n";
 
     fn runtime() -> ScriptRuntime {
-        let dll = std::path::Path::new(
-            "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
-        );
-        let Ok(data) = std::fs::read(dll) else {
-            panic!("KSP install required for scene binding tests");
-        };
+        let dll = crate::ksp_install::managed_assembly()
+            .expect("KSP install required for scene binding tests");
         let name = dll.to_string_lossy().into_owned();
+        let data = std::fs::read(&dll).expect("KSP assembly must be readable");
         let asm = rustydotnet::assembly::Assembly::load_bytes(data, &name).unwrap();
         ScriptRuntime::from_assembly(asm, String::new()).unwrap()
     }
 
     fn loading_scene_index() -> Option<(GuidIndex, Scene, SceneGraph)> {
-        let root = std::path::Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let root_path = ksp_assets::install_root()?.join("Assets");
+        let root = root_path.as_path();
         let scene_path = root.join("_Scenes/ksploading.unity");
         let input = std::fs::read_to_string(scene_path).ok()?;
         let index = GuidIndex::scan(root).ok()?;

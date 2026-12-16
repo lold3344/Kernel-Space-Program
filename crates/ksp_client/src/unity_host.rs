@@ -118,6 +118,71 @@ impl UnityHost {
             // --- LoadingScreen statics -------------------------------------
             ("LoadingScreen", "set_Instance") => Void,
 
+            // --- TMP/UI base hooks ----------------------------------------
+            // TMP's Awake reads `Graphic.canvas` to walk up to its Canvas.
+            // Answer "the root GameObject" — Unity's Canvas lives there.
+            ("UnityEngine.UI.Graphic", "get_canvas") => {
+                let canvas = self
+                    .object_index
+                    .values()
+                    .find(|c| c.class_id == 223) // 223 = Unity Canvas
+                    .map(|c| c.managed_obj_id);
+                return Ok(match canvas {
+                    Some(id) if id >= 0 => Return(Value::Ref(id as u32)),
+                    _ => Return(Value::Null),
+                });
+            }
+            // GameObject.transform aliases the component lookup.
+            ("UnityEngine.GameObject", "get_transform") => {
+                let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
+                let goid = self
+                    .object_index
+                    .get(&obj_id)
+                    .map(|c| c.game_object_id)
+                    .filter(|&g| g >= 0)
+                    .unwrap_or(obj_id);
+                let transform = self
+                    .object_index
+                    .values()
+                    .find(|c| c.class_id == 4 && c.game_object_id == goid)
+                    .map(|c| c.managed_obj_id);
+                return Ok(match transform {
+                    Some(id) if id >= 0 => Return(Value::Ref(id as u32)),
+                    _ => Return(Value::Null),
+                });
+            }
+            // UnityEngine.Object.FindObjectOfType / FindObjectsOfType — the
+            // generic T is invisible to the interpreter, so return the first
+            // registered component (scene order). Documented approx like
+            // GetComponent above.
+            ("UnityEngine.Object", "FindObjectOfType")
+            | ("UnityEngine.Object", "FindObjectsOfType") => {
+                let first = self
+                    .object_index
+                    .values()
+                    .min_by_key(|c| c.game_object_id)
+                    .map(|c| c.managed_obj_id);
+                return Ok(match first {
+                    Some(id) if id >= 0 => Return(Value::Ref(id as u32)),
+                    _ => Return(Value::Null),
+                });
+            }
+            // Threading/Application/DateTime LCG scaffolding used by KSP's
+            // bootstrap checks (HighLogic.Awake reads these for sanity checks).
+            ("System.Threading.Thread", "get_CurrentThread") => {
+                return Ok(Return(Value::Ref(self.alloc_opaque_handle(vm))));
+            }
+            ("System.Threading.Thread", "get_ManagedThreadId") => {
+                return Ok(Return(Value::I4(1)));
+            }
+            ("System.DateTime", "get_Now") | ("System.DateTime", "get_UtcNow") => {
+                // DateTime is a value type; a zero ValueType is a valid epoch.
+                return Ok(Return(Value::ValueType(vec![Value::I8(0)])));
+            }
+            ("System.DateTime", "get_Ticks") => {
+                return Ok(Return(Value::I8(0)));
+            }
+
             // --- Component lookup ------------------------------------------
             ("UnityEngine.Component", "get_gameObject") => {
                 // A Component's gameObject is the GameObject it is attached
@@ -189,12 +254,8 @@ impl UnityHost {
                     None => Return(Value::Null),
                 });
             }
-            ("UnityEngine.Object", "FindObjectOfType") | ("UnityEngine.Object", "FindObjectsOfType") => {
-                self.effects
-                    .unhandled
-                    .push(format!("FindObjectOfType<{declaring}::{name}>"));
-                return Ok(NotAnIcall);
-            }
+            // FindObjectOfType handled earlier (returns the first registered
+            // component); the legacy unhandled branch is removed.
             ("UnityEngine.Debug", "Log")
             | ("UnityEngine.Debug", "LogWarning")
             | ("UnityEngine.Debug", "LogError") => {
@@ -286,16 +347,24 @@ impl UnityHost {
                 Return(Value::I4(exists as i32))
             }
             ("System.IO.Directory", "CreateDirectory") => {
-                // Awake ensures the user-screens directory exists. Mirror the
-                // real behaviour: create it (idempotent) under the app root.
-                // Real .NET returns a DirectoryInfo we do not model; a null
-                // return is legal here because the CIL only Dup/Pop's it.
+                // Awake ensures the user-screens directory exists. The path
+                // comes from interpreted CIL and is untrusted: only allow
+                // creation inside the app root, never arbitrary locations.
                 let path = args
                     .first()
                     .and_then(|v| vm.read_string(v))
                     .unwrap_or_default();
-                if !path.is_empty() {
-                    let _ = std::fs::create_dir_all(&path);
+                let root = std::path::Path::new(&self.app_root);
+                let target = std::path::Path::new(&path);
+                let allowed = !path.is_empty()
+                    && target.is_absolute()
+                    && target.starts_with(root);
+                if allowed {
+                    let _ = std::fs::create_dir_all(target);
+                } else {
+                    self.effects
+                        .unhandled
+                        .push(format!("CreateDirectory sandboxed: {path}"));
                 }
                 Return(Value::Null)
             }

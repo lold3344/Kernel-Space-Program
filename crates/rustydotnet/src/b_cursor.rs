@@ -87,7 +87,7 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn read_slice_at(&self, offset: usize, n: usize) -> Result<&'a [u8]> {
-        if offset.checked_add(n).map_or(true, |end| end > self.data.len()) {
+        if offset.checked_add(n).is_none_or(|end| end > self.data.len()) {
             return Err(Error::fmt_err(format!(
                 "slice out of range: offset 0x{offset:X}, len {n}, total 0x{:X}",
                 self.data.len()

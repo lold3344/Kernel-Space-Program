@@ -3,6 +3,21 @@ members = ["crates/ksp_assets", "crates/ksp_core", "crates/ksp_render", "crates/
 default-members = [".", "crates/ksp_client"]
 resolver = "3"
 
+# Shared lint policy for every member crate (opt-in via `lints.workspace = true`).
+# Keeps clippy/rustc warnings actionable instead of letting them accumulate.
+[workspace.lints.rust]
+# ksp_render wraps ash in `unsafe fn` boundaries; the Vulkan calls inside are
+# all unsafe by design and audited at the module boundary. Requiring per-call
+# `unsafe{}` blocks there would be pure noise — callers uphold the contracts.
+unsafe_op_in_unsafe_fn = "allow"
+
+[workspace.lints.clippy]
+# Catch real bugs; allow stylistic lints to stay at their default level.
+all = { level = "warn", priority = -1 }
+correctness = "deny"
+suspicious = "deny"
+perf = "warn"
+
 [package]
 name = "kernel-space-program"
 version = "0.1.0"

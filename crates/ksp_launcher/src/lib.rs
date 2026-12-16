@@ -133,10 +133,10 @@ fn process(path: &Path, cache_dir: &Path) -> Result<CachedTexture, CacheError> {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let hash = blake3::hash(&bytes);
         let cache_path = cache_dir.join(format!("{}.ksptex", hash.to_hex()));
-        if let Ok(data) = fs::read(&cache_path) {
-            if unpack(&data, hash.as_bytes()).is_some() {
-                return Ok(true);
-            }
+        if let Ok(data) = fs::read(&cache_path)
+            && unpack(&data, hash.as_bytes()).is_some()
+        {
+            return Ok(true);
         }
         let texture = decode_png(&bytes).map_err(|e| e.to_string())?;
         let data = pack(&texture, hash.as_bytes());

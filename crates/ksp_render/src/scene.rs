@@ -156,6 +156,21 @@ impl Scene {
         Ok(s)
     }
 
+    /// Recreate the graphics pipelines for a (possibly new) render pass while
+    /// keeping the vertex/index/image buffers. Called on a surface-FORMAT
+    /// change; a plain resize reuses the existing pipelines.
+    ///
+    /// # Safety
+    /// `render_pass` must be valid for `device` and the device must be idle.
+    pub unsafe fn recreate_pipeline(&mut self, render_pass: vk::RenderPass) -> Result<(), String> {
+        self.device
+            .destroy_pipeline(self.transparent_pipeline, None);
+        self.device.destroy_pipeline(self.pipeline, None);
+        self.pipeline = vk::Pipeline::null();
+        self.transparent_pipeline = vk::Pipeline::null();
+        self.create_pipeline(render_pass)
+    }
+
     unsafe fn buffer(
         &self,
         bytes: &[u8],

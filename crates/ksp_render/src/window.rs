@@ -233,11 +233,9 @@ mod swapchain_tests {
 }
 
 struct SceneEntry {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+    /// GPU-side scene (vertex/index/image buffers + pipelines). CPU-side copies
+    /// are not kept — a format change only rebuilds pipelines (3.3), so there is
+    /// no need to retain the source data on the CPU.
     gpu: Option<Scene>,
 }
 
@@ -259,6 +257,9 @@ pub struct WindowDevice {
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     render_pass: vk::RenderPass,
+    /// The surface format the render pass was built for. A resize with the
+    /// same format reuses the pass and skips pipeline/scene rebuild (3.3).
+    render_pass_format: vk::Format,
     framebuffers: Vec<vk::Framebuffer>,
     depth_image: vk::Image,
     depth_view: vk::ImageView,
@@ -267,7 +268,11 @@ pub struct WindowDevice {
     extent: vk::Extent2D,
     format: vk::Format,
     pool: vk::CommandPool,
-    command: vk::CommandBuffer,
+    /// One command buffer per frame-in-flight slot. With a single shared
+    /// buffer the CPU had to wait for the *previous* frame before recording;
+    /// per-slot buffers let recording start as soon as the slot's own fence
+    /// signals, so CPU recording overlaps GPU execution of the other slot.
+    commands: [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     /// Per-frame-in-flight sync. The slot rotates each presented frame, so the
     /// fence for slot N is not re-used until the GPU finished the previous
     /// frame that used the same slot. Fixes the race where a frame re-signals
@@ -386,6 +391,7 @@ impl WindowDevice {
             images: Vec::new(),
             views: Vec::new(),
             render_pass: vk::RenderPass::null(),
+            render_pass_format: vk::Format::UNDEFINED,
             framebuffers: Vec::new(),
             depth_image: vk::Image::null(),
             depth_view: vk::ImageView::null(),
@@ -394,7 +400,7 @@ impl WindowDevice {
             extent: vk::Extent2D::default(),
             format: vk::Format::UNDEFINED,
             pool: vk::CommandPool::null(),
-            command: vk::CommandBuffer::null(),
+            commands: [vk::CommandBuffer::null(); FRAMES_IN_FLIGHT],
             frame_sync: std::array::from_fn(|_| FrameSync {
                 image_available: vk::Semaphore::null(),
                 fence: vk::Fence::null(),
@@ -410,12 +416,13 @@ impl WindowDevice {
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
-            this.command = this.device.allocate_command_buffers(
+            let allocated = this.device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(this.pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
+                    .command_buffer_count(FRAMES_IN_FLIGHT as u32),
+            )?;
+            this.commands.copy_from_slice(&allocated);
             for slot in &mut this.frame_sync {
                 slot.image_available = this
                     .device
@@ -464,11 +471,11 @@ impl WindowDevice {
         if self.unusable {
             return Err(WindowError::Unusable);
         }
-        if self.needs_resize {
-            if let Err(e) = self.recreate() {
-                self.unusable = true;
-                return Err(e);
-            }
+        if self.needs_resize
+            && let Err(e) = self.recreate()
+        {
+            self.unusable = true;
+            return Err(e);
         }
         if self.render_pass == vk::RenderPass::null() {
             return Err(WindowError::SurfaceUnavailable);
@@ -492,14 +499,7 @@ impl WindowDevice {
             owner: self.owner,
             index: self.scenes.len(),
         };
-        self.scenes.push(SceneEntry {
-            vertices: vertices.to_vec(),
-            indices: indices.to_vec(),
-            width,
-            height,
-            rgba: rgba.to_vec(),
-            gpu: Some(gpu),
-        });
+        self.scenes.push(SceneEntry { gpu: Some(gpu) });
         Ok(handle)
     }
     pub fn extent(&self) -> vk::Extent2D {
@@ -513,6 +513,9 @@ impl WindowDevice {
         self.needs_resize = true;
     }
 
+    /// Destroy swapchain-dependent (extent-dependent) resources. The render
+    /// pass is kept: it depends only on the surface format, so a resize with
+    /// the same format reuses it and skips rebuilding pipelines/scenes.
     fn destroy_swapchain(&mut self) {
         drop(self.overlay.take());
         for scene in &mut self.scenes {
@@ -521,10 +524,6 @@ impl WindowDevice {
         unsafe {
             for framebuffer in self.framebuffers.drain(..) {
                 self.device.destroy_framebuffer(framebuffer, None);
-            }
-            if self.render_pass != vk::RenderPass::null() {
-                self.device.destroy_render_pass(self.render_pass, None);
-                self.render_pass = vk::RenderPass::null();
             }
             if self.depth_view != vk::ImageView::null() {
                 self.device.destroy_image_view(self.depth_view, None);
@@ -626,7 +625,13 @@ impl WindowDevice {
             .present_mode(vk::PresentModeKHR::FIFO)
             .clipped(true);
         unsafe {
-            self.device.device_wait_idle()?;
+            // 3.4: don't stall the whole device. We only need the frames that
+            // are still in flight to finish before destroying the swapchain
+            // and depth resources they reference. Wait on the in-flight fences
+            // and reset the slot counter so frame_sync stays consistent.
+            let fences: Vec<vk::Fence> = self.frame_sync.iter().map(|s| s.fence).collect();
+            self.device.wait_for_fences(&fences, true, u64::MAX)?;
+            self.frame_slot = 0;
         }
         self.destroy_swapchain();
         self.swapchain = unsafe { self.swapchain_loader.create_swapchain(&info, None) }?;
@@ -777,18 +782,41 @@ impl WindowDevice {
                 .dst_access_mask(attachment_access)
                 .dependency_flags(vk::DependencyFlags::BY_REGION),
         ];
-        self.render_pass = unsafe {
-            self.device.create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&attachments)
-                    .subpasses(&subpasses)
-                    .dependencies(&dependencies),
-                None,
-            )
-        }?;
-        self.overlay = Some(
-            unsafe { Overlay::new(&self.device, self.render_pass) }.map_err(WindowError::Scene)?,
-        );
+        // 3.3: Rebuilding the render pass, pipelines and per-scene GPU buffers
+        // is only needed when the surface FORMAT changed. A plain resize keeps
+        // the same format, so on that path we reuse the render pass and only
+        // recreate the extent-dependent depth target and framebuffers. This stops window
+        // resizing from stalling on full scene re-upload.
+        let format_changed = self.render_pass_format != chosen.format
+            || self.render_pass == vk::RenderPass::null();
+        if format_changed {
+            if self.render_pass != vk::RenderPass::null() {
+                unsafe { self.device.destroy_render_pass(self.render_pass, None) };
+                self.render_pass = vk::RenderPass::null();
+            }
+            self.render_pass = unsafe {
+                self.device.create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses)
+                        .dependencies(&dependencies),
+                    None,
+                )
+            }?;
+            self.render_pass_format = chosen.format;
+            self.overlay = Some(
+                unsafe { Overlay::new(&self.device, self.render_pass) }
+                    .map_err(WindowError::Scene)?,
+            );
+            // Rebind existing GPU buffers to the new render pass by rebuilding
+            // only their pipelines — no vertex/texture re-upload.
+            for entry in &mut self.scenes {
+                if let Some(gpu) = entry.gpu.as_mut() {
+                    unsafe { gpu.recreate_pipeline(self.render_pass) }
+                        .map_err(WindowError::Scene)?;
+                }
+            }
+        }
         for &view in &self.views {
             let attachments = [view, self.depth_view];
             let info = vk::FramebufferCreateInfo::default()
@@ -799,25 +827,6 @@ impl WindowDevice {
                 .layers(1);
             self.framebuffers
                 .push(unsafe { self.device.create_framebuffer(&info, None) }?);
-        }
-        for entry in &mut self.scenes {
-            entry.gpu = Some(
-                unsafe {
-                    Scene::new(
-                        &self.device,
-                        Arc::clone(self.allocator.as_ref().unwrap()),
-                        self.queue,
-                        self.queue_family_index,
-                        self.render_pass,
-                        &entry.vertices,
-                        &entry.indices,
-                        entry.width,
-                        entry.height,
-                        &entry.rgba,
-                    )
-                }
-                .map_err(WindowError::Scene)?,
-            );
         }
         self.extent = extent;
         self.format = chosen.format;
@@ -897,11 +906,11 @@ impl WindowDevice {
             self.needs_resize = true;
             return Ok(FrameStatus::Skipped);
         }
-        if self.needs_resize {
-            if let Err(e) = self.recreate() {
-                self.unusable = true;
-                return Err(e);
-            }
+        if self.needs_resize
+            && let Err(e) = self.recreate()
+        {
+            self.unusable = true;
+            return Err(e);
         }
         if self.needs_resize {
             return Ok(FrameStatus::Skipped);
@@ -937,10 +946,13 @@ impl WindowDevice {
                 }
                 Err(e) => return Err(e.into()),
             };
+            // Per-slot command buffer: the slot fence we just waited on also
+            // guarantees this buffer is no longer being executed by the GPU.
+            let command = self.commands[self.frame_slot];
             self.device
-                .reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
-                self.command,
+                command,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
@@ -966,21 +978,25 @@ impl WindowDevice {
                 })
                 .clear_values(&clears);
             self.device
-                .cmd_begin_render_pass(self.command, &begin, vk::SubpassContents::INLINE);
+                .cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            // Vulkan NDC has Y down; Unity's input meshes are Y-up. A negative
+            // viewport height flips the clip Y so Unity content renders upright
+            // (VK_KHR_maintenance1 / Vulkan 1.1+, available everywhere).
+            let height = self.extent.height as f32;
             self.device.cmd_set_viewport(
-                self.command,
+                command,
                 0,
                 &[vk::Viewport {
                     x: 0.0,
-                    y: 0.0,
+                    y: height,
                     width: self.extent.width as f32,
-                    height: self.extent.height as f32,
+                    height: -height,
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }],
             );
             self.device.cmd_set_scissor(
-                self.command,
+                command,
                 0,
                 &[vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
@@ -1009,7 +1025,7 @@ impl WindowDevice {
                         .src_access_mask(access)
                         .dst_access_mask(access);
                     self.device.cmd_pipeline_barrier(
-                        self.command,
+                        command,
                         stages,
                         stages,
                         vk::DependencyFlags::BY_REGION,
@@ -1019,13 +1035,13 @@ impl WindowDevice {
                     );
                     if count != 0 {
                         self.device.cmd_clear_attachments(
-                            self.command,
+                            command,
                             &attachments[..count],
                             &[rect],
                         );
                     }
                     self.device.cmd_pipeline_barrier(
-                        self.command,
+                        command,
                         stages,
                         stages,
                         vk::DependencyFlags::BY_REGION,
@@ -1040,7 +1056,7 @@ impl WindowDevice {
                             .gpu
                             .as_ref()
                             .expect("scene is recreated with swapchain")
-                            .draw_with_transparency(self.command, &draw.mvp, transparent);
+                            .draw_with_transparency(command, &draw.mvp, transparent);
                     }
                 }
             }
@@ -1048,7 +1064,7 @@ impl WindowDevice {
                 self.overlay
                     .as_ref()
                     .expect("overlay is recreated with swapchain")
-                    .draw_images(self.command, self.extent, images, |handle| {
+                    .draw_images(command, self.extent, images, |handle| {
                         self.scenes[handle.index]
                             .gpu
                             .as_ref()
@@ -1060,13 +1076,13 @@ impl WindowDevice {
                 self.overlay
                     .as_ref()
                     .expect("overlay is recreated with swapchain")
-                    .draw(self.command, self.extent, overlay);
+                    .draw(command, self.extent, overlay);
             }
-            self.device.cmd_end_render_pass(self.command);
-            self.device.end_command_buffer(self.command)?;
+            self.device.cmd_end_render_pass(command);
+            self.device.end_command_buffer(command)?;
             let waits = [sync.image_available];
             let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let commands = [self.command];
+            let commands = [command];
             let signals = [self.render_finished[index as usize]];
             let submit = vk::SubmitInfo::default()
                 .wait_semaphores(&waits)
