@@ -31,3 +31,5 @@ rustc-ice-*.txt
 CLAUDE.md
 MIGRATION_MAP.md
 TODO.md
+REVIEW.md
+crates/rustydotnet/AGENTS.md

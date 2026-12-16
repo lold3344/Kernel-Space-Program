@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ksp_assets", "crates/ksp_core", "crates/ksp_render", "crates/ksp_launcher", "crates/ksp_client"]
+members = ["crates/ksp_assets", "crates/ksp_core", "crates/ksp_render", "crates/ksp_launcher", "crates/ksp_client", "crates/rustydotnet"]
 default-members = [".", "crates/ksp_client"]
 resolver = "3"
 

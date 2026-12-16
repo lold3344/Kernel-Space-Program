@@ -268,10 +268,24 @@ pub struct WindowDevice {
     format: vk::Format,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
-    image_available: vk::Semaphore,
-    fence: vk::Fence,
+    /// Per-frame-in-flight sync. The slot rotates each presented frame, so the
+    /// fence for slot N is not re-used until the GPU finished the previous
+    /// frame that used the same slot. Fixes the race where a frame re-signals
+    /// a semaphore still being waited on by an in-flight present.
+    frame_sync: [FrameSync; FRAMES_IN_FLIGHT],
+    /// Index of the frame slot used for the next acquire/submit.
+    frame_slot: usize,
     needs_resize: bool,
     unusable: bool,
+}
+
+/// Number of frames that may be in flight on the GPU at once.
+const FRAMES_IN_FLIGHT: usize = 2;
+
+/// One frame's worth of synchronisation primitives.
+struct FrameSync {
+    image_available: vk::Semaphore,
+    fence: vk::Fence,
 }
 impl WindowDevice {
     pub fn new(window: Arc<Window>) -> Result<Self, WindowError> {
@@ -381,8 +395,11 @@ impl WindowDevice {
             format: vk::Format::UNDEFINED,
             pool: vk::CommandPool::null(),
             command: vk::CommandBuffer::null(),
-            image_available: vk::Semaphore::null(),
-            fence: vk::Fence::null(),
+            frame_sync: std::array::from_fn(|_| FrameSync {
+                image_available: vk::Semaphore::null(),
+                fence: vk::Fence::null(),
+            }),
+            frame_slot: 0,
             needs_resize: true,
             unusable: false,
         };
@@ -399,13 +416,15 @@ impl WindowDevice {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
             )?[0];
-            this.image_available = this
-                .device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-            this.fence = this.device.create_fence(
-                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-                None,
-            )?;
+            for slot in &mut this.frame_sync {
+                slot.image_available = this
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                slot.fence = this.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )?;
+            }
         }
         this.recreate()?;
         Ok(this)
@@ -901,11 +920,14 @@ impl WindowDevice {
         images: &[crate::overlay::OverlayImage],
     ) -> Result<FrameStatus, WindowError> {
         unsafe {
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            // Wait for the previous frame that used this slot to finish, so
+            // its fence and image_available semaphore are idle again.
+            let sync = &self.frame_sync[self.frame_slot];
+            self.device.wait_for_fences(&[sync.fence], true, u64::MAX)?;
             let (index, suboptimal) = match self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
-                self.image_available,
+                sync.image_available,
                 vk::Fence::null(),
             ) {
                 Ok(v) => v,
@@ -1042,7 +1064,7 @@ impl WindowDevice {
             }
             self.device.cmd_end_render_pass(self.command);
             self.device.end_command_buffer(self.command)?;
-            let waits = [self.image_available];
+            let waits = [sync.image_available];
             let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let commands = [self.command];
             let signals = [self.render_finished[index as usize]];
@@ -1051,9 +1073,12 @@ impl WindowDevice {
                 .wait_dst_stage_mask(&stages)
                 .command_buffers(&commands)
                 .signal_semaphores(&signals);
-            self.device.reset_fences(&[self.fence])?;
+            self.device.reset_fences(&[sync.fence])?;
             self.device
-                .queue_submit(self.queue, &[submit], self.fence)?;
+                .queue_submit(self.queue, &[submit], sync.fence)?;
+            // Rotate the slot so the next frame waits on the other in-flight
+            // fence before reusing its acquire semaphore.
+            self.frame_slot = (self.frame_slot + 1) % FRAMES_IN_FLIGHT;
             let chains = [self.swapchain];
             let indices = [index];
             let present = vk::PresentInfoKHR::default()
@@ -1079,11 +1104,15 @@ impl Drop for WindowDevice {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.destroy_swapchain();
-            if self.fence != vk::Fence::null() {
-                self.device.destroy_fence(self.fence, None);
-            }
-            if self.image_available != vk::Semaphore::null() {
-                self.device.destroy_semaphore(self.image_available, None);
+            for slot in &mut self.frame_sync {
+                if slot.fence != vk::Fence::null() {
+                    self.device.destroy_fence(slot.fence, None);
+                    slot.fence = vk::Fence::null();
+                }
+                if slot.image_available != vk::Semaphore::null() {
+                    self.device.destroy_semaphore(slot.image_available, None);
+                    slot.image_available = vk::Semaphore::null();
+                }
             }
             if self.pool != vk::CommandPool::null() {
                 self.device.destroy_command_pool(self.pool, None);

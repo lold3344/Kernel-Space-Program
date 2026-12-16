@@ -63,7 +63,11 @@ impl PidClamp {
                     (self.integral + error * dt).clamp(-self.integral_max, self.integral_max);
             }
         }
-        self.derivative = (error - self.error_last) / dt;
+        self.derivative = if dt > 0.0 {
+            (error - self.error_last) / dt
+        } else {
+            0.0
+        };
         self.error_last = error;
         self.output = self.kp * self.tuning_scalar * self.kp_scalar * error
             + self.ki * self.tuning_scalar * self.ki_scalar * self.integral

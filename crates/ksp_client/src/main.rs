@@ -1,5 +1,6 @@
 mod camera;
 mod canvas;
+mod ksp_install;
 mod prepare;
 mod runtime;
 mod scene_bind;
@@ -14,7 +15,6 @@ use ksp_assets::{
     scene_meshes::SceneMeshes,
     unity::Scene,
 };
-use ksp_launcher::scene_cache::{CacheStatus, SceneCache};
 use ksp_render::{
     overlay::{OverlayImage, OverlayRect},
     window::{CameraDraws, Draw, FrameStatus, SceneHandle, WindowDevice},
@@ -146,6 +146,22 @@ struct LoadedScene {
     cameras: Vec<Camera>,
     draws: Vec<prepare::PreparedDraw>,
     canvas: canvas::Canvas,
+    /// Interpreter state after binding the scene's MonoBehaviours and running
+    /// the load-order messages (Awake/OnEnable). Present only for scenes whose
+    /// assembly resolved; effects already applied are drained by the caller.
+    #[allow(dead_code)] // consumed by the render layer in the next step
+    scripts: Option<ScriptScene>,
+}
+
+/// Outcome of running the scene's scripts: the drained host effects plus the
+/// bind diagnostics. The VM itself is not `Send` (Rc-based heap), so it lives
+/// and dies inside `LoadedScene::load`; only its observable effects cross the
+/// thread boundary.
+#[allow(dead_code)] // consumed by the render layer in the next step
+struct ScriptScene {
+    effects: crate::unity_host::HostEffects,
+    behaviours_bound: usize,
+    notes: Vec<String>,
 }
 
 enum LoadEvent {
@@ -295,31 +311,25 @@ fn select_menu_environment(scene: &Scene, graph: &mut SceneGraph) -> Vec<String>
 
 impl LoadedScene {
     fn load(
-        root: &Path,
+        _root: &Path,
         name: &str,
         index: &GuidIndex,
         proxy: &EventLoopProxy<LoadEvent>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let cache = SceneCache::new(
-            std::env::temp_dir()
-                .join("kernel-space-program-cache")
-                .join("scenes"),
-        );
-        let cached = load_stage(proxy, &format!("{name} source document cache"), || {
-            cache.load_file(&root.join("_Scenes").join(name))
+        let out_root = Path::new(r"C:\Users\lold\Documents\GitHub\unity-to-rust-tools\out");
+        let stem = name.strip_suffix(".unity").unwrap_or(name);
+        let scene = load_stage(proxy, &format!("{name} exported scene"), || {
+            ksp_assets::exported::load_exported_scene(
+                &out_root.join(stem).join(format!("{stem}.full.json")),
+            )
         })
         .map_err(|error| format!("{name}: {error}"))?;
-        let status = match &cached.status {
-            CacheStatus::Hit => "hit".to_owned(),
-            CacheStatus::Miss => "miss; parsed and stored".to_owned(),
-            CacheStatus::Rebuilt(reason) => format!("rebuilt after error: {reason}"),
-            CacheStatus::NotStored(reason) => format!("parsed but not stored: {reason}"),
-        };
         let _ = proxy.send_event(LoadEvent::Progress(format!(
-            "{name} source document cache: {status}"
+            "{name}: loaded {} exported documents",
+            scene.documents().len()
         )));
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
-            SceneAssets::collect(&cached.scene, index, |scene, graph| {
+            SceneAssets::collect(&scene, index, |scene, graph| {
                 for diagnostic in select_menu_environment(scene, graph) {
                     let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
                 }
@@ -358,6 +368,26 @@ impl LoadedScene {
         let draws = load_stage(proxy, &format!("{name} draw preparation"), || {
             Ok::<_, std::convert::Infallible>(prepare::prepare(&meshes))
         })?;
+        // Stage 4: bind the scene's MonoBehaviours to the real interpreter and
+        // run the load-order messages (Awake → OnEnable). Only scenes that opt
+        // in (the loading screen today) pay for the assembly load; failures
+        // surface as progress diagnostics, never as fabricated behaviour.
+        // Runs before `Animation::new` because that consumes `graph`.
+        let scripts = if name == "ksploading.unity" {
+            match load_stage(proxy, &format!("{name} script binding"), || {
+                bind_scene_scripts(&scene, &graph, index, proxy)
+            }) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = proxy.send_event(LoadEvent::Progress(format!(
+                        "{name} scripts: {e}"
+                    )));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let animation = if scene.documents().iter().any(|doc| {
             doc.class_id == 114
                 && doc.data["MonoBehaviour"]["m_Script"]["guid"].as_str() == Some(ROTATO_GUID)
@@ -372,8 +402,52 @@ impl LoadedScene {
             cameras,
             draws,
             canvas,
+            scripts,
         })
     }
+}
+
+/// Bind one scene's MonoBehaviours to the real `Assembly-CSharp.dll` and run
+/// the Unity load-order messages. Assembly path comes from the KSP install
+/// (Steam layout); the app root drives `KSPUtil.ApplicationRootPath`.
+fn bind_scene_scripts(
+    scene: &ksp_assets::unity::Scene,
+    graph: &ksp_assets::scene_graph::SceneGraph,
+    index: &GuidIndex,
+    proxy: &EventLoopProxy<LoadEvent>,
+) -> Result<ScriptScene, String> {
+    let managed = crate::ksp_install::managed_assembly()?;
+    let app_root = crate::ksp_install::app_root();
+    let mut rt = runtime::ScriptRuntime::load(&managed, app_root)?;
+    let report = scene_bind::bind_scene(&mut rt, scene, graph, index)?;
+    let _ = proxy.send_event(LoadEvent::Progress(format!(
+        "scripts: {} behaviours bound, {} notes",
+        report.behaviours.len(),
+        report.notes.len()
+    )));
+    for note in &report.notes {
+        let _ = proxy.send_event(LoadEvent::Progress(format!("bind: {note}")));
+    }
+    // Load order phase one; a throwing Awake is reported, not hidden, and the
+    // scene still presents (Unity would log the exception and continue).
+    if let Err(e) = rt.run_awake(&report.behaviours) {
+        let _ = proxy.send_event(LoadEvent::Progress(format!("scripts Awake: {e}")));
+    }
+    let effects = rt.take_effects();
+    let _ = proxy.send_event(LoadEvent::Progress(format!(
+        "scripts: Awake produced {} log lines, {} text sets, {} progress sets",
+        effects.logs.len(),
+        effects.text_sets.len(),
+        effects.progress_sets.len()
+    )));
+    for line in &effects.logs {
+        let _ = proxy.send_event(LoadEvent::Progress(format!("cil: {line}")));
+    }
+    Ok(ScriptScene {
+        effects,
+        behaviours_bound: report.behaviours.len(),
+        notes: report.notes,
+    })
 }
 
 struct RenderObject {
@@ -1131,47 +1205,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<LoadEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     std::thread::spawn(move || {
-        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
-            let index = load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?;
-            let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
-            let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
-            let _ = proxy.send_event(LoadEvent::Progress(
-                "Discovering PNG files for launcher cache".into(),
-            ));
-            let cache = std::env::temp_dir()
-                .join("kernel-space-program-cache")
-                .join("textures");
-            let report = ksp_launcher::cache_pngs(root, &cache, |progress| {
-                let _ = proxy.send_event(LoadEvent::Progress(format!(
-                    "PNG cache {}/{}: {} ({})",
-                    progress.completed,
-                    progress.total,
-                    progress.path.display(),
-                    match progress.cache_hit {
-                        Some(true) => "hit",
-                        Some(false) => "decoded",
-                        None => "error",
-                    }
-                )));
-            })?;
-            for error in &report.errors {
-                let _ = proxy.send_event(LoadEvent::Progress(format!(
-                    "Cache error {}: {}",
-                    error.path.display(),
-                    error.message
-                )));
+        // Catch panics so a loader failure surfaces as LoadEvent::Failed
+        // instead of leaving the loading screen spinning forever.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (|| -> Result<(), Box<dyn std::error::Error>> {
+                let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+                let index = load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?;
+                let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
+                let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
+                let _ = proxy.send_event(LoadEvent::Progress(
+                    "Discovering PNG files for launcher cache".into(),
+                ));
+                let cache = std::env::temp_dir()
+                    .join("kernel-space-program-cache")
+                    .join("textures");
+                let report = ksp_launcher::cache_pngs(root, &cache, |progress| {
+                    let _ = proxy.send_event(LoadEvent::Progress(format!(
+                        "PNG cache {}/{}: {} ({})",
+                        progress.completed,
+                        progress.total,
+                        progress.path.display(),
+                        match progress.cache_hit {
+                            Some(true) => "hit",
+                            Some(false) => "decoded",
+                            None => "error",
+                        }
+                    )));
+                })?;
+                for error in &report.errors {
+                    let _ = proxy.send_event(LoadEvent::Progress(format!(
+                        "Cache error {}: {}",
+                        error.path.display(),
+                        error.message
+                    )));
+                }
+                if !report.errors.is_empty() {
+                    return Err(format!("{} PNG cache errors", report.errors.len()).into());
+                }
+                drop(report);
+                let menu = LoadedScene::load(root, "kspMainMenu.unity", &index, &proxy)?;
+                let _ = proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(menu)));
+                Ok(())
+            })()
+        }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = proxy.send_event(LoadEvent::Failed(error.to_string()));
             }
-            if !report.errors.is_empty() {
-                return Err(format!("{} PNG cache errors", report.errors.len()).into());
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "loader thread panicked".to_string());
+                let _ = proxy.send_event(LoadEvent::Failed(format!("panicked: {message}")));
             }
-            drop(report);
-            let menu = LoadedScene::load(root, "kspMainMenu.unity", &index, &proxy)?;
-            let _ = proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(menu)));
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = proxy.send_event(LoadEvent::Failed(error.to_string()));
         }
     });
     event_loop.set_control_flow(ControlFlow::Poll);

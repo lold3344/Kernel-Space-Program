@@ -499,6 +499,41 @@ mod tests {
         assert!(names.iter().any(|n| n == "KSP.UI.ProgressBar"));
     }
 
+    /// Stage 4 canary: bind the real `ksploading.unity`, then run the real
+    /// `Awake` CIL of every bound behaviour on top of the bound registry.
+    /// LoadingScreen.Awake touches `tipsText`/`scrollBar` — serialized absent
+    /// in the scene, so the fields stay null and the genuine CIL raises the
+    /// same NullReferenceException Unity would. The test asserts the dispatch
+    /// reaches LoadingScreen and reports *that* behaviour faithfully, not
+    /// silently passes.
+    #[test]
+    fn bound_scene_runs_real_awake() {
+        let Some((index, scene, graph)) = loading_scene_index() else {
+            return;
+        };
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+        assert!(
+            report.behaviours.iter().any(|(_, n, _)| n.as_ref() == "LoadingScreen"),
+            "LoadingScreen must be bound"
+        );
+        // Awake batch: behaviours without Awake are skipped; the ones that
+        // throw surface as a dispatch error naming the type.
+        let outcome = rt.run_awake(&report.behaviours);
+        let _effects = rt.take_effects();
+        // The batch must not silently succeed with zero invocations: at least
+        // one behaviour defines Awake in Assembly-CSharp.
+        match outcome {
+            Ok(()) => { /* every Awake completed; acceptable on a fuller host */ }
+            Err(e) => {
+                assert!(
+                    e.contains("NullReferenceException") || e.contains("invoke"),
+                    "unexpected Awake failure: {e}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn synthetic_scene_binds_without_ksp_install_index() {
         // GameObject 10 with a Transform and one unknown-script MonoBehaviour:

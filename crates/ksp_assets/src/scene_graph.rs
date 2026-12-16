@@ -509,6 +509,7 @@ mod tests {
             "--- !u!1 &{id}\nGameObject:\n  m_Name: object{id}\n  m_IsActive: {active}\n  m_Component:\n  - component: {{fileID: {transform}}}\n{extras}"
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn transform(
         id: i64,
         owner: i64,

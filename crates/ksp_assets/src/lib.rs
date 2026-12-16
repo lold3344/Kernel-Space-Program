@@ -1,10 +1,12 @@
 pub mod asset_parser;
 pub mod config;
+pub mod exported;
 pub mod flight_scene;
 pub mod guid;
 pub mod material;
 pub mod mesh;
 pub mod prefab;
+pub mod prefab_spawn;
 pub mod scene_graph;
 pub mod scene_meshes;
 pub mod texture;

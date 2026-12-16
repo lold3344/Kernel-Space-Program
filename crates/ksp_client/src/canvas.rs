@@ -161,6 +161,17 @@ pub struct Canvas {
 impl Canvas {
     pub fn collect(assets: &SceneAssets, index: &GuidIndex) -> Self {
         let mut result = Self::default();
+        eprintln!(
+            "Canvas::collect: {} canvases, {} UI components, {} graph nodes",
+            assets
+                .ui
+                .components
+                .iter()
+                .filter(|c| c.kind == ComponentKind::Canvas)
+                .count(),
+            assets.ui.components.len(),
+            assets.graph.nodes.len()
+        );
         let nodes: HashMap<_, _> = assets
             .graph
             .nodes
@@ -193,23 +204,32 @@ impl Canvas {
         let mut sorted = Vec::new();
         let mut textures = HashMap::new();
         let mut fonts = HashMap::new();
+        let mut drop_no_node = 0usize;
+        let mut drop_disabled = 0usize;
+        let mut drop_chain = 0usize;
+        let mut drop_graphic = 0usize;
         for component in &assets.ui.components {
             let Some(node) = component
                 .game_object
                 .as_ref()
                 .and_then(|r| nodes.get(&r.file_id))
                 .copied()
-                .filter(|n| n.active_in_hierarchy && n.rect_transform.is_some())
+                .filter(|n| n.active_in_hierarchy)
             else {
+                drop_no_node += 1;
                 continue;
             };
             if component.enabled != Some(true) {
+                drop_disabled += 1;
                 continue;
             }
             let raw = &component.raw["MonoBehaviour"];
             let mut chain = Vec::new();
             let mut order = Vec::new();
             let mut current = node;
+            // Walk up the transform hierarchy collecting RectTransform layout
+            // until a Canvas is reached. Intermediate plain Transforms do not
+            // contribute layout but must not break the search.
             let canvas_order = loop {
                 if let Some(&(enabled, world, sort)) = canvases.get(&current.game_object_id) {
                     if world {
@@ -223,10 +243,9 @@ impl Canvas {
                     }
                     break enabled.then_some(sort);
                 }
-                if let Some(raw) = &current.rect_transform {
-                    let Ok(layout) = RectTransformLayout::from_yaml(raw) else {
-                        break None;
-                    };
+                if let Some(raw) = &current.rect_transform
+                    && let Ok(layout) = RectTransformLayout::from_yaml(raw)
+                {
                     chain.push(layout);
                     order.push(raw["m_RootOrder"].as_i64().unwrap_or(0));
                 }
@@ -236,6 +255,7 @@ impl Canvas {
                 current = parent;
             };
             let Some(canvas_order) = canvas_order else {
+                drop_chain += 1;
                 continue;
             };
             chain.reverse();
@@ -336,7 +356,10 @@ impl Canvas {
                     };
                     Graphic::Image(texture)
                 }
-                _ => continue,
+                _ => {
+                    drop_graphic += 1;
+                    continue;
+                }
             };
             sorted.push((
                 canvas_order,
@@ -349,6 +372,14 @@ impl Canvas {
                 },
             ));
         }
+        eprintln!(
+            "Canvas::collect kept {} elements; dropped: {} no-node, {} disabled, {} broken-parent-chain, {} unknown-graphic",
+            sorted.len(),
+            drop_no_node,
+            drop_disabled,
+            drop_chain,
+            drop_graphic
+        );
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         result.elements = sorted.into_iter().map(|(_, _, element)| element).collect();
         result

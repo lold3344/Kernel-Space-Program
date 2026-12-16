@@ -218,9 +218,9 @@ impl ScriptRuntime {
 
     /// Dispatch one Unity message to a whole set of behaviours, in the order
     /// the behaviours were created (scene order). Behaviours whose type does
-    /// not define the message are skipped. Errors abort the batch and report
-    /// the failing type: a Unity message that throws would take down the
-    /// scene load the same way.
+    /// not define the message are skipped. A behaviour whose message throws
+    /// is logged and skipped — Unity logs the exception and keeps loading the
+    /// scene, it does not abort the remaining behaviours' Awake calls.
     #[allow(dead_code)] // wired into the real scene-host in the next step
     pub fn dispatch_message(
         &mut self,
@@ -229,10 +229,17 @@ impl ScriptRuntime {
     ) -> Result<usize, String> {
         let mut invoked = 0;
         for (file_id, type_fullname, this) in behaviours {
-            if self.invoke_message(type_fullname, this, message)? {
-                invoked += 1;
+            match self.invoke_message(type_fullname, this, message) {
+                Ok(true) => invoked += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    self.host(|host| {
+                        host.effects.logs.push(format!(
+                            "[{message}] {type_fullname} (doc {file_id}) threw: {e}"
+                        ));
+                    });
+                }
             }
-            let _ = file_id; // identity retained for future ordering/diagnostics
         }
         Ok(invoked)
     }

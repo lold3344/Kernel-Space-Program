@@ -77,19 +77,6 @@ fn compile_shader(stage: naga::ShaderStage, entry: &str) -> Result<Vec<u32>, Str
     .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn shader_stages_compile() {
-        for (stage, entry) in [
-            (naga::ShaderStage::Vertex, "vs_main"),
-            (naga::ShaderStage::Fragment, "fs_main"),
-        ] {
-            assert_eq!(super::compile_shader(stage, entry).unwrap()[0], 0x0723_0203);
-        }
-    }
-}
-
 impl Scene {
     /// Creates and synchronously uploads one mesh and RGBA8 UNORM texture.
     /// `queue` must belong to `queue_family` and support graphics and transfer.
@@ -709,6 +696,19 @@ impl Drop for Scene {
                     let _ = allocator.free(a);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shader_stages_compile() {
+        for (stage, entry) in [
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_main"),
+        ] {
+            assert_eq!(super::compile_shader(stage, entry).unwrap()[0], 0x0723_0203);
         }
     }
 }

@@ -105,12 +105,16 @@ pub fn elements_from_state_vectors(
     if !h.is_finite() || !p.is_finite() || p <= 0.0 || !energy.is_finite() || !e.is_finite() {
         return Err(OrbitError::NumericalOverflow);
     }
-    let a = if energy == 0.0 {
+    // Classify by eccentricity, not by energy == 0.0 (a measure-zero event for
+    // f64). Near-parabolic orbits (|e - 1| < eps) report an infinite semi-major
+    // axis instead of a giant meaningless number.
+    let parabolic = (e - 1.0).abs() < 1e-9;
+    let a = if parabolic || energy == 0.0 {
         f64::INFINITY
     } else {
         -mu / (2.0 * energy)
     };
-    if energy != 0.0 && !a.is_finite() {
+    if !parabolic && energy != 0.0 && !a.is_finite() {
         return Err(OrbitError::NumericalOverflow);
     }
     let node = [-hhat[1], hhat[0], 0.0];

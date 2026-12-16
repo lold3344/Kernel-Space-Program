@@ -246,9 +246,12 @@ pub fn reversed_z_perspective(
     let y = 1.0 / (fov_y_radians * 0.5).tan();
     let a = near / (far - near);
     let b = near * (far / (far - near));
+    // Vulkan clip-space has Y pointing down; negate the Y row so the scene is
+    // not upside down (the overlay path already flips manually, the 3D path
+    // must not rely on the caller to compensate).
     let matrix = [
         [y / aspect, 0.0, 0.0, 0.0],
-        [0.0, y, 0.0, 0.0],
+        [0.0, -y, 0.0, 0.0],
         [0.0, 0.0, a, -1.0],
         [0.0, 0.0, b, 0.0],
     ];
@@ -332,7 +335,8 @@ mod tests {
         close(depth(-100.0), 0.0);
         assert!(depth(-1.0) > depth(-10.0));
         close(m[0][0], 0.5);
-        close(m[1][1], 1.0);
+        // Y is negated for Vulkan clip-space.
+        close(m[1][1], -1.0);
     }
     #[test]
     fn orthographic_signed_clip_planes() {

@@ -101,6 +101,15 @@ impl Vessels {
             inertia: std::array::from_fn(|a| self.inertia[a][index]),
         }
     }
+
+    /// Adds an instantaneous velocity change to one vessel, in place, without
+    /// touching position or orientation. Used to apply the rocket-equation
+    /// impulse so it is not double-counted by the force integrator.
+    pub fn apply_delta_v(&mut self, index: usize, delta_v: [f64; 3]) {
+        for (axis, dv) in delta_v.iter().enumerate() {
+            self.velocity[axis][index] += dv;
+        }
+    }
 }
 
 fn acceleration(position: [f64; 3], force: [f64; 3], mass: f64, mu: f64) -> [f64; 3] {
@@ -367,7 +376,7 @@ pub fn powered_tick_multiple(
     }
     let initial_mass = *mass;
     let [w, x, y, z] = state.orientation;
-    let mut engine_force = [0.0; 3];
+    let mut engine_delta_v = [0.0; 3];
     for (engine, output) in engines.iter().zip(burns.iter_mut()) {
         let burn = propulsion.tick(
             engine.id,
@@ -377,23 +386,33 @@ pub fn powered_tick_multiple(
             integrator.timestep(),
         );
         *output = burn;
-        *mass -= burn.consumed_mass;
-        assert!(mass.is_finite() && *mass > 0.0, "burn exceeded vessel mass");
-        let [a, b, c] = engine.direction;
-        // q * [0, direction] * conjugate(q).
-        let t = [
-            2.0 * (y * c - z * b),
-            2.0 * (z * a - x * c),
-            2.0 * (x * b - y * a),
-        ];
-        let direction = [
-            a + w * t[0] + y * t[2] - z * t[1],
-            b + w * t[1] + z * t[0] - x * t[2],
-            c + w * t[2] + x * t[1] - y * t[0],
-        ];
-        for i in 0..3 {
-            engine_force[i] += direction[i] * burn.thrust;
+        // Rocket equation: Δv = ve * ln(m0/m1) over this engine's own burn,
+        // applied directly to velocity so the force integrator does not
+        // re-integrate it. exhaust velocity is thrust / mass flow.
+        let burn_mass = burn.consumed_mass.min(*mass);
+        if burn.thrust > 0.0 && burn.consumed_mass > 0.0 && burn_mass > 0.0 {
+            let exhaust_velocity = burn.thrust * integrator.timestep() / burn.consumed_mass;
+            let m1 = *mass - burn_mass;
+            if m1 > 0.0 {
+                let delta_v = exhaust_velocity * (*mass / m1).ln();
+                let [a, b, c] = engine.direction;
+                // q * [0, direction] * conjugate(q).
+                let t = [
+                    2.0 * (y * c - z * b),
+                    2.0 * (z * a - x * c),
+                    2.0 * (x * b - y * a),
+                ];
+                let direction = [
+                    a + w * t[0] + y * t[2] - z * t[1],
+                    b + w * t[1] + z * t[0] - x * t[2],
+                    c + w * t[2] + x * t[1] - y * t[0],
+                ];
+                for i in 0..3 {
+                    engine_delta_v[i] += direction[i] * delta_v;
+                }
+            }
         }
+        *mass = (*mass - burn.consumed_mass).max(f64::MIN_POSITIVE);
     }
     let (wheel, residual) = if let Some(h) = hold {
         let requested = h.controller.update(
@@ -435,8 +454,7 @@ pub fn powered_tick_multiple(
         }
         wrench.force = wrench.force.map(|v| v * fraction);
         wrench.torque = wrench.torque.map(|v| v * fraction);
-        *mass -= received * r.density;
-        assert!(mass.is_finite() && *mass > 0.0, "burn exceeded vessel mass");
+        *mass = (*mass - received * r.density).max(f64::MIN_POSITIVE);
     }
     let [a, b, c] = wrench.force;
     let t = [
@@ -449,12 +467,15 @@ pub fn powered_tick_multiple(
         b + w * t[1] + z * t[0] - x * t[2],
         c + w * t[2] + x * t[1] - y * t[0],
     ];
+    // Apply the engine Δv directly, then integrate only RCS/gravity forces so
+    // the rocket-equation impulse is not double-counted.
+    body.apply_delta_v(0, engine_delta_v);
     integrator.tick(
         body,
         &[TickInput {
-            force: std::array::from_fn(|i| engine_force[i] + rcs_world[i]),
+            force: rcs_world,
             torque: std::array::from_fn(|i| wheel[i] + wrench.torque[i]),
-            mass: initial_mass * 0.5 + *mass * 0.5,
+            mass: initial_mass,
         }],
     );
     wrench
@@ -549,7 +570,8 @@ mod tests {
         );
         near(first.thrust, 1.0, 1e-12);
         near(mass, 2.5, 1e-12);
-        near(body.state(0).velocity[1], 1.0 / 3.0, 0.0001);
+        // Rocket equation: dv = ve * ln(m0/m1) = 1 * ln(3.5/2.5).
+        near(body.state(0).velocity[1], (3.5_f64 / 2.5).ln(), 0.001);
         assert!(body.state(0).velocity[0] < 0.0);
         let second = powered_tick(
             &integrator,
@@ -664,7 +686,9 @@ mod tests {
         near(wrench.force[1], 0.5, 1e-12);
         near(wrench.torque[2], 0.5, 1e-12);
         near(commands[0], 0.25, 1e-12);
-        near(body.state(0).velocity[0], -0.5 / 1.75, 1e-12);
+        // Throttle is zero, so no rocket-equation term; RCS force uses the
+        // initial mass directly.
+        near(body.state(0).velocity[0], -0.5 / 2.0, 1e-12);
         near(body.state(0).angular_velocity[2], 0.5, 1e-12);
         near(mass, 1.5, 1e-12);
         near(resources.get(root, 1).unwrap().amount, 0.0, 1e-12);
@@ -742,10 +766,13 @@ mod tests {
         near(burns[0].thrust, 1.0, 1e-12);
         near(burns[1].thrust, 0.5, 1e-12);
         near(mass, 2.0, 1e-12);
-        near(body.state(0).velocity[0], 1.0 / 2.75, 1e-12);
-        near(body.state(0).velocity[1], 0.5 / 2.75, 1e-12);
-        near(body.state(0).position[0], 1.0 + 0.5 / 2.75, 1e-12);
-        near(body.state(0).position[1], 0.25 / 2.75, 1e-12);
+        // Δv applied directly; integrator then advances position by v*dt.
+        let dv_x = (3.5_f64 / 2.5).ln();
+        let dv_y = (2.5_f64 / 2.0).ln();
+        near(body.state(0).velocity[0], dv_x, 1e-12);
+        near(body.state(0).velocity[1], dv_y, 1e-12);
+        near(body.state(0).position[0], 1.0 + dv_x, 1e-12);
+        near(body.state(0).position[1], dv_y, 1e-12);
         let before = body.state(0);
         let mut outputs = [BurnResult::default(); 2];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

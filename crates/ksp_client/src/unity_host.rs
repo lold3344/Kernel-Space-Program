@@ -36,6 +36,14 @@ pub struct UnityHost {
     pub app_root: String,
     /// Simulated frame time in seconds for `UnityEngine.Time`.
     pub delta_time: f32,
+    /// Logical screen size reported to `UnityEngine.Screen`.
+    pub screen_width: i32,
+    pub screen_height: i32,
+    /// Graphics device string reported to `UnityEngine.SystemInfo`.
+    pub graphics_device: String,
+    /// Counter for opaque handle ids (negative space, never colliding with
+    /// managed heap refs).
+    pub next_handle: i64,
 
     /// Linkage between managed-object identity and concrete components the
     /// scene graph has already loaded. `obj_id → component` gives the host
@@ -76,10 +84,23 @@ impl UnityHost {
             effects: HostEffects::default(),
             app_root,
             delta_time: 0.0,
+            screen_width: 1920,
+            screen_height: 1080,
+            graphics_device: String::new(),
+            next_handle: -1,
             object_index: std::collections::HashMap::new(),
             game_objects: std::collections::HashMap::new(),
             instance_handles: std::collections::HashMap::new(),
         }
+    }
+
+    /// Allocate an opaque identity as a real object on the VM heap. This keeps
+    /// the reference non-null, dereferenceable, and free of the u32 overflow /
+    /// negative-id collisions the synthetic handle space had.
+    fn alloc_opaque_handle(&mut self, vm: &mut Vm) -> rustydotnet::values::ObjRef {
+        let token = self.next_handle as u32;
+        self.next_handle -= 1;
+        vm.heap.alloc(rustydotnet::heap::Object::Handle { token })
     }
 
     /// Build the rustydotnet host hook. The returned closure is stored in
@@ -99,33 +120,47 @@ impl UnityHost {
 
             // --- Component lookup ------------------------------------------
             ("UnityEngine.Component", "get_gameObject") => {
+                // A Component's gameObject is the GameObject it is attached
+                // to — never a sibling component. Look up the GameObject's
+                // own managed id and return it.
                 let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
                 let game_obj = self.object_index.get(&obj_id).map(|c| c.game_object_id);
-                let managed_id = self
-                    .game_objects
-                    .get(&game_obj.unwrap_or(-1))
-                    .and_then(|node| node.components.first())
-                    .copied()
-                    .unwrap_or(-1);
-                let value = if managed_id >= 0 {
-                    Return(Value::Ref(managed_id as u32))
-                } else {
-                    Return(Value::Null)
+                let value = match game_obj {
+                    Some(goid) => {
+                        let managed = self
+                            .object_index
+                            .values()
+                            .find(|c| c.class_id == 1 && c.game_object_id == goid)
+                            .map(|c| c.managed_obj_id);
+                        match managed {
+                            Some(id) if id >= 0 => Return(Value::Ref(id as u32)),
+                            _ => Return(Value::Null),
+                        }
+                    }
+                    None => Return(Value::Null),
                 };
                 return Ok(value);
             }
             ("UnityEngine.Component", "get_transform") | ("UnityEngine.Component", "get_Transform") => {
+                // A Component's transform is the Transform (class 4) of the
+                // same GameObject — never the component itself.
                 let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
-                let managed_id = self
-                    .object_index
-                    .get(&obj_id)
-                    .map(|c| c.managed_obj_id)
-                    .unwrap_or(-1);
-                return Ok(if managed_id >= 0 {
-                    Return(Value::Ref(managed_id as u32))
-                } else {
-                    Return(Value::Null)
-                });
+                let game_obj = self.object_index.get(&obj_id).map(|c| c.game_object_id);
+                let value = match game_obj {
+                    Some(goid) => {
+                        let managed = self
+                            .object_index
+                            .values()
+                            .find(|c| c.class_id == 4 && c.game_object_id == goid)
+                            .map(|c| c.managed_obj_id);
+                        match managed {
+                            Some(id) if id >= 0 => Return(Value::Ref(id as u32)),
+                            _ => Return(Value::Null),
+                        }
+                    }
+                    None => Return(Value::Null),
+                };
+                return Ok(value);
             }
             // --- Component lookup: GetComponent<T> family -------------------
             // The interpreter does not instantiate generics, so the generic
@@ -197,6 +232,38 @@ impl UnityHost {
             ("UnityEngine.Object", "get_name") | ("UnityEngine.Object", "ToString") => {
                 let s = vm.new_string(String::new());
                 Return(s)
+            }
+            // Object destruction is native-side bookkeeping (the render scene
+            // graph is authoritative); on the host it is a no-op. Singletons
+            // (`… instance already exists, destroying!`) rely on it being
+            // legal on a duplicate instance.
+            ("UnityEngine.Object", "Destroy")
+            | ("UnityEngine.Object", "DestroyImmediate")
+            | ("UnityEngine.Object", "DontDestroyOnLoad") => Void,
+            ("UnityEngine.GameObject", "AddComponent") => {
+                // Real Unity attaches a component; we return a non-null heap
+                // handle so `!= null` checks behave.
+                let handle = self.alloc_opaque_handle(vm);
+                Return(Value::Ref(handle))
+            }
+            ("UnityEngine.Transform", "get_root") => {
+                let id = args.first().and_then(obj_id).unwrap_or(-1);
+                Return(if id >= 0 { Value::Ref(id as u32) } else { Value::Null })
+            }
+
+            // --- Screen / SystemInfo / Shader (read-only device queries) -----
+            ("UnityEngine.Screen", "get_width") => Return(Value::I4(self.screen_width)),
+            ("UnityEngine.Screen", "get_height") => Return(Value::I4(self.screen_height)),
+            ("UnityEngine.SystemInfo", "get_graphicsDeviceVersion")
+            | ("UnityEngine.SystemInfo", "get_graphicsDeviceName") => {
+                Return(vm.new_string(self.graphics_device.clone()))
+            }
+            ("UnityEngine.Shader", "PropertyToID") => {
+                // Deterministic id from the property name; Unity hashes the
+                // same way (id only feeds shader-set lookups).
+                let name = args.first().and_then(|v| vm.read_string(v)).unwrap_or_default();
+                let id = name.bytes().fold(0i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32));
+                Return(Value::I4(id))
             }
 
             // --- Diagnostics ------------------------------------------------
