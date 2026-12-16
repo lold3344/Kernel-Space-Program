@@ -9,4 +9,5 @@ ksp_render = { path = "../ksp_render" }
 ksp_launcher = { path = "../ksp_launcher" }
 rustydotnet = { path = "C:/Users/lold/Desktop/Rusty dotNET Interpreter" }
 winit = "0.30"
+yaml-rust2 = "0.13"
 fontdue = "0.9"

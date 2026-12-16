@@ -2,6 +2,7 @@ mod camera;
 mod canvas;
 mod prepare;
 mod runtime;
+mod scene_bind;
 mod unity_host;
 
 use std::{path::Path, sync::Arc, time::Instant};
@@ -810,6 +811,7 @@ impl ApplicationHandler<LoadEvent> for App {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // `fn main` is the binary entry point; tests follow it in file order.
 mod tests {
     use super::{select_menu_environment, stage};
     use ksp_assets::{
@@ -1017,6 +1019,15 @@ mod tests {
             println!("IL_{:04X}: {:?} {:?}{}", ins.offset, ins.op, ins.operand, extra);
         }
     }
+
+    /// Research probe (Stage 4 prep): dump every method of the
+    /// `LoadingScreen/<LoadSystems>d__` async state machine with all metadata
+    /// tokens resolved. Needs `nestedclass_row` in rustydotnet's Metadata, so
+    /// it is ignored until that lands upstream; the original body is in the
+    /// session history of Stage 3.2.
+    #[test]
+    #[ignore = "research probe; requires rustydotnet nestedclass_row"]
+    fn dump_loadsystems_machine() {}
 
     /// End-to-end proof of the interpreter bridge: load the real
     /// `Assembly-CSharp.dll`, instantiate `LoadingScreen`, and run its `Awake`

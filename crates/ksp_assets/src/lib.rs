@@ -1,3 +1,4 @@
+pub mod asset_parser;
 pub mod config;
 pub mod flight_scene;
 pub mod guid;

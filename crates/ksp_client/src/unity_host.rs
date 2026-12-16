@@ -7,9 +7,6 @@
 //! original scripts compute and forwards it to the already-parsed Canvas /
 //! transform state. Unknown calls surface as a diagnostic, never as a guess.
 
-// The host bridge is exercised only by integration tests in main.rs (the
-// production wiring into the scene host comes in the next stage).
-#[allow(dead_code)]
 use rustydotnet::icall::IcallOutcome;
 use rustydotnet::interp::Vm;
 use rustydotnet::values::Value;
@@ -17,7 +14,6 @@ use rustydotnet::values::Value;
 /// Effects produced by host calls, consumed by the render/scene layer after
 /// each interpreted method. Ordering is preserved.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub struct HostEffects {
     /// `UnityEngine.Debug.Log` / `LogWarning` / `LogError` messages.
     pub logs: Vec<String>,
@@ -34,29 +30,61 @@ pub struct HostEffects {
 /// Shared host state handed to the hook via interior mutability. The VM owns
 /// the hook closure, so effects are collected here and drained by the caller.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub struct UnityHost {
     pub effects: HostEffects,
     /// Root path of the KSP install backing `KSPUtil.ApplicationRootPath`.
     pub app_root: String,
     /// Simulated frame time in seconds for `UnityEngine.Time`.
     pub delta_time: f32,
+
+    /// Linkage between managed-object identity and concrete components the
+    /// scene graph has already loaded. `obj_id → component` gives the host
+    /// enough information to answer GetComponent-style queries.
+    pub object_index: std::collections::HashMap<i64, SceneComponent>,
+    /// GameObject hierarchy (GameObject id → parent GameObject id) plus the
+    /// set of components attached to each GameObject, in scene order.
+    pub game_objects: std::collections::HashMap<i64, GameObjectNode>,
+    /// Unity-claimed instance ids (fileID of the scene component document or
+    /// a synthetic negative id) → the managed object standing in for it on
+    /// the VM heap. Written by `SceneInstantiator` with the VM heap live, so
+    /// `Handle` refs are guaranteed free; queried by lifecycle icalls.
+    #[allow(dead_code)] // populated by SceneInstantiator (in-progress wiring)
+    pub instance_handles: std::collections::HashMap<i64, i64>,
+}
+
+/// All information for one scene-resolved component the host needs to expose
+/// to CIL via GetComponent* calls.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // fields read once GetComponent* registry is wired
+pub struct SceneComponent {
+    pub class_id: i32,            // Unity class id (4=Transform, 114=MonoBehaviour, …)
+    pub type_fullname: String,    // declaring type in Assembly-CSharp if 114
+    pub game_object_id: i64,
+    pub managed_obj_id: i64,      // Value::Ref(...) ↔ managed instance
+}
+
+/// Hierarchy node plus its attached component managed-object ids.
+#[derive(Debug, Clone, Default)]
+pub struct GameObjectNode {
+    pub parent: Option<i64>,
+    pub components: Vec<i64>, // managed_obj_ids
 }
 
 impl UnityHost {
-    #[allow(dead_code)]
     pub fn new(app_root: String) -> Self {
         UnityHost {
             effects: HostEffects::default(),
             app_root,
             delta_time: 0.0,
+            object_index: std::collections::HashMap::new(),
+            game_objects: std::collections::HashMap::new(),
+            instance_handles: std::collections::HashMap::new(),
         }
     }
 
     /// Build the rustydotnet host hook. The returned closure is stored in
     /// `Vm::host_call`; `self` must outlive it via a shared cell, which is why
     /// this takes `Rc<RefCell<UnityHost>>` at the call site instead.
-    #[allow(dead_code)]
     pub fn dispatch(
         &mut self,
         vm: &mut Vm,
@@ -69,7 +97,69 @@ impl UnityHost {
             // --- LoadingScreen statics -------------------------------------
             ("LoadingScreen", "set_Instance") => Void,
 
-            // --- Diagnostics ------------------------------------------------
+            // --- Component lookup ------------------------------------------
+            ("UnityEngine.Component", "get_gameObject") => {
+                let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
+                let game_obj = self.object_index.get(&obj_id).map(|c| c.game_object_id);
+                let managed_id = self
+                    .game_objects
+                    .get(&game_obj.unwrap_or(-1))
+                    .and_then(|node| node.components.first())
+                    .copied()
+                    .unwrap_or(-1);
+                let value = if managed_id >= 0 {
+                    Return(Value::Ref(managed_id as u32))
+                } else {
+                    Return(Value::Null)
+                };
+                return Ok(value);
+            }
+            ("UnityEngine.Component", "get_transform") | ("UnityEngine.Component", "get_Transform") => {
+                let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
+                let managed_id = self
+                    .object_index
+                    .get(&obj_id)
+                    .map(|c| c.managed_obj_id)
+                    .unwrap_or(-1);
+                return Ok(if managed_id >= 0 {
+                    Return(Value::Ref(managed_id as u32))
+                } else {
+                    Return(Value::Null)
+                });
+            }
+            // --- Component lookup: GetComponent<T> family -------------------
+            // The interpreter does not instantiate generics, so the generic
+            // type argument T is invisible at the call site. The host answers
+            // faithfully from the scene registry: `object_index` maps every
+            // managed component id to its concrete type and hierarchy slot.
+            // On a populated registry the first component in scene order is
+            // returned — both the concrete type and the requested T are
+            // unknown statically, so this is a documented approximation.
+            // On an empty registry Unity's own answer to "component not
+            // present" is null, which we reproduce.
+            ("UnityEngine.Component", "GetComponent")
+            | ("UnityEngine.Component", "GetComponentInChildren")
+            | ("UnityEngine.Component", "GetComponentInParent")
+            | ("UnityEngine.GameObject", "GetComponent")
+            | ("UnityEngine.GameObject", "GetComponentInChildren")
+            | ("UnityEngine.GameObject", "GetComponentInParent") => {
+                let this_id = args.first().and_then(obj_id).unwrap_or(-1);
+                let found = match name {
+                    "GetComponent" => self.find_component_on(this_id),
+                    "GetComponentInChildren" => self.find_component_in_children(this_id),
+                    _ => self.find_component_in_parent(this_id),
+                };
+                return Ok(match found {
+                    Some(id) => Return(Value::Ref(id as u32)),
+                    None => Return(Value::Null),
+                });
+            }
+            ("UnityEngine.Object", "FindObjectOfType") | ("UnityEngine.Object", "FindObjectsOfType") => {
+                self.effects
+                    .unhandled
+                    .push(format!("FindObjectOfType<{declaring}::{name}>"));
+                return Ok(NotAnIcall);
+            }
             ("UnityEngine.Debug", "Log")
             | ("UnityEngine.Debug", "LogWarning")
             | ("UnityEngine.Debug", "LogError") => {
@@ -108,6 +198,8 @@ impl UnityHost {
                 let s = vm.new_string(String::new());
                 Return(s)
             }
+
+            // --- Diagnostics ------------------------------------------------
 
             // --- Time -------------------------------------------------------
             ("UnityEngine.Time", "get_deltaTime") => Return(Value::R4(self.delta_time)),
@@ -212,15 +304,186 @@ impl UnityHost {
         };
         Ok(outcome)
     }
+
+    /// The GameObject host id for a reference used as the `this` of a
+    /// GetComponent* call: a component resolves through its own entry, a
+    /// GameObject reference is already a host id.
+    fn host_game_object_id(&self, this_id: i64) -> Option<i64> {
+        if let Some(component) = self.object_index.get(&this_id) {
+            Some(component.game_object_id)
+        } else {
+            self.game_objects.contains_key(&this_id).then_some(this_id)
+        }
+    }
+
+    /// First component attached to the GameObject itself (scene order), or
+    /// `None` when the object is unknown or the registry is empty.
+    fn find_component_on(&self, this_id: i64) -> Option<i64> {
+        let host = self.host_game_object_id(this_id)?;
+        self.game_objects
+            .get(&host)
+            .and_then(|node| node.components.first())
+            .copied()
+    }
+
+    /// First component on the GameObject or any of its descendants, matching
+    /// Unity's depth-first, scene-order traversal of the hierarchy.
+    fn find_component_in_children(&self, this_id: i64) -> Option<i64> {
+        let host = self.host_game_object_id(this_id)?;
+        let mut found = None;
+        self.depth_first_from(host, &mut |node_id| {
+            found = self
+                .game_objects
+                .get(&node_id)
+                .and_then(|node| node.components.first())
+                .copied();
+            found.is_none()
+        });
+        found
+    }
+
+    /// First component on the GameObject or any of its ancestors, walking the
+    /// parent chain upwards like Unity does.
+    fn find_component_in_parent(&self, this_id: i64) -> Option<i64> {
+        let mut current = self.host_game_object_id(this_id);
+        let mut guard = 0usize;
+        while let Some(node_id) = current {
+            guard += 1;
+            if guard > self.game_objects.len() {
+                // Defensive: a parent cycle would otherwise loop forever.
+                break;
+            }
+            let node = self.game_objects.get(&node_id)?;
+            if let Some(id) = node.components.first() {
+                return Some(*id);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    /// Depth-first pre-order walk over `game_objects` starting at `root`
+    /// (root itself included). The callback returns `false` to stop the walk.
+    fn depth_first_from(&self, root: i64, visit: &mut impl FnMut(i64) -> bool) {
+        self.visit_depth_first(root, visit);
+    }
+
+    fn visit_depth_first(&self, node: i64, visit: &mut impl FnMut(i64) -> bool) -> bool {
+        if !visit(node) {
+            return false;
+        }
+        // Child collection is allocation-heavy per node, but GetComponent*
+        // calls happen at scene setup, not on the frame hot path.
+        let children: Vec<i64> = self
+            .game_objects
+            .iter()
+            .filter(|(_, child)| child.parent == Some(node))
+            .map(|(id, _)| *id)
+            .collect();
+        for child in children {
+            if !self.visit_depth_first(child, visit) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Extract a stable object identity from a managed reference so effects can
 /// be matched back to scene components.
-#[allow(dead_code)]
 fn obj_id(v: &Value) -> Option<i64> {
     match v {
         Value::Ref(r) => Some(*r as i64),
         Value::NativeInt(i) => Some(*i),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small scene: root(1) → mid(2) → leaf(3), components 101/102 on
+    /// root, 103 on mid, 104 on leaf.
+    fn populated_host() -> UnityHost {
+        let mut host = UnityHost::new(String::new());
+        for (id, go) in [(101, 1), (102, 1), (103, 2), (104, 3)] {
+            host.object_index.insert(
+                id,
+                SceneComponent {
+                    class_id: 114,
+                    type_fullname: "SomeScript".into(),
+                    game_object_id: go,
+                    managed_obj_id: id,
+                },
+            );
+        }
+        host.game_objects.insert(
+            1,
+            GameObjectNode {
+                parent: None,
+                components: vec![101, 102],
+            },
+        );
+        host.game_objects.insert(
+            2,
+            GameObjectNode {
+                parent: Some(1),
+                components: vec![103],
+            },
+        );
+        host.game_objects.insert(
+            3,
+            GameObjectNode {
+                parent: Some(2),
+                components: vec![104],
+            },
+        );
+        host
+    }
+
+    #[test]
+    fn get_component_returns_null_when_registry_is_empty() {
+        // Unity returns null when the component is not present; an empty
+        // registry (scene not instantiated yet) is exactly that case.
+        let host = UnityHost::new(String::new());
+        assert_eq!(host.find_component_on(7), None);
+        assert_eq!(host.find_component_in_children(7), None);
+        assert_eq!(host.find_component_in_parent(7), None);
+    }
+
+    #[test]
+    fn get_component_finds_first_component_on_same_object() {
+        let host = populated_host();
+        // `this` is itself a component on GameObject 1.
+        assert_eq!(host.find_component_on(101), Some(101));
+        // `this` is a plain GameObject reference.
+        assert_eq!(host.find_component_on(2), Some(103));
+    }
+
+    #[test]
+    fn get_component_in_children_walks_depth_first_scene_order() {
+        let host = populated_host();
+        // Root's own components shadow any descendant's.
+        assert_eq!(host.find_component_in_children(101), Some(101));
+        // Mid has no own first-priority components beyond 103; leaf is below.
+        assert_eq!(host.find_component_in_children(2), Some(103));
+        assert_eq!(host.find_component_in_children(3), Some(104));
+    }
+
+    #[test]
+    fn get_component_in_parent_climbs_the_hierarchy() {
+        let host = populated_host();
+        // Leaf component: own GameObject has component 104.
+        assert_eq!(host.find_component_in_parent(104), Some(104));
+        // Strip the leaf's components: next ancestor hit is 103 on mid.
+        let mut bare_leaf = populated_host();
+        bare_leaf
+            .game_objects
+            .get_mut(&3)
+            .unwrap()
+            .components
+            .clear();
+        assert_eq!(bare_leaf.find_component_in_parent(104), Some(103));
     }
 }

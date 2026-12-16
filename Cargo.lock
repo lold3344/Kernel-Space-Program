@@ -781,6 +781,7 @@ dependencies = [
  "ksp_render",
  "rustydotnet",
  "winit",
+ "yaml-rust2",
 ]
 
 [[package]]

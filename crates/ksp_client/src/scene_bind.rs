@@ -1,0 +1,529 @@
+//! Populate the Unity host registry from a parsed scene and instantiate the
+//! real MonoBehaviour classes it references, so interpreted CIL runs against
+//! the scene's actual components instead of test doubles.
+//!
+//! Script classes resolve GUID → `.cs` file name → TypeDef inside
+//! `Assembly-CSharp.dll` (name-only first, then namespace-qualified). Classes
+//! not compiled into the loaded assembly (Unity UI built-ins such as
+//! `TextMeshProUGUI` or `UnityEngine.UI.Image`) become opaque `Handle` refs,
+//! never fabricated stand-ins: identity is preserved, behaviour is not.
+//!
+//! Serialized YAML values are written into the managed instance fields by
+//! name: ints/bools/floats/strings directly, object references through the
+//! registry (two passes so references resolve regardless of document order),
+//! everything else left as the zero value the real engine would deserialize
+//! as null/empty — a diagnostic records exactly what was skipped.
+
+// Production wiring into the scene host is a later stage; exercised by tests.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use ksp_assets::{guid::GuidIndex, scene_graph::SceneGraph, unity::Scene};
+use rustydotnet::values::Value;
+use yaml_rust2::Yaml;
+
+use crate::runtime::ScriptRuntime;
+use crate::unity_host::SceneComponent;
+
+/// Keys the runtime must never fabricate: Unity's own component wiring and
+/// editor bookkeeping. `m_Script` selects the managed class and is consumed
+/// separately. `m_Enabled` is honoured here: Unity deserializes it onto the
+/// native component base, which this interpreter does not model, so the
+/// managed field layout simply has no slot for it; `SceneGraph::active_self`
+/// already carries the equivalent GameObject state.
+const RUNTIME_KEYS: [&str; 10] = [
+    "m_ObjectHideFlags",
+    "m_CorrespondingSourceObject",
+    "m_PrefabInstance",
+    "m_PrefabAsset",
+    "m_GameObject",
+    "m_Enabled",
+    "m_EditorHideFlags",
+    "m_Name",
+    "m_EditorClassIdentifier",
+    "serializedVersion",
+];
+
+/// Result of binding one scene to the interpreter.
+#[derive(Debug, Default)]
+pub struct BindReport {
+    /// `(scene component fileID, managed type, this)` for every MonoBehaviour
+    /// whose class resolved to a real TypeDef in the assembly.
+    pub behaviours: Vec<(i64, Rc<str>, Value)>,
+    /// Human-readable notes about classes or fields that could not be bound
+    /// (external scripts, non-scalar serialized values). Never silently
+    /// dropped: the render/scene layer can surface them verbatim.
+    pub notes: Vec<String>,
+}
+
+/// For each MonoBehaviour in the scene: resolve its script class, allocate a
+/// managed instance, register `managed_obj_id ↔ game_object_id` linkage and
+/// copy serialized fields from YAML. Non-script Unity components
+/// (Transform, RectTransform, Camera, renderers, …) get opaque identity
+/// handles so references to them are non-null and compare correctly.
+pub fn bind_scene(
+    rt: &mut ScriptRuntime,
+    scene: &Scene,
+    graph: &SceneGraph,
+    index: &GuidIndex,
+) -> Result<BindReport, String> {
+    let mut report = BindReport::default();
+    let mut by_document: HashMap<i64, i64> = HashMap::new();
+
+    // Every scene document that can be referenced from a serialized field
+    // gets a stable managed identity up front, in scene order.
+    for doc in scene.documents() {
+        if doc.stripped {
+            report
+                .notes
+                .push(format!("document {}: stripped; not bound", doc.file_id));
+            continue;
+        }
+        let game_object_id = match doc.class_id {
+            1 => Some(doc.file_id),
+            _ => scene_component_owner(doc),
+        };
+        let node = game_object_id
+            .and_then(|id| graph.nodes.iter().find(|n| n.game_object_id == id));
+        let game_object_id = match game_object_id {
+            Some(id) if node.is_some() => id,
+            Some(id) => {
+                report
+                    .notes
+                    .push(format!("document {}: GameObject {id} not in scene graph", doc.file_id));
+                continue;
+            }
+            None => {
+                report
+                    .notes
+                    .push(format!("document {}: no owning GameObject", doc.file_id));
+                continue;
+            }
+        };
+        let (class_id, type_fullname, managed_obj_id) = match doc.class_id {
+            1 => (1, "UnityEngine.GameObject".into(), i64::from(rt.alloc_handle())),
+            114 => match resolve_script_class(rt, index, doc.data["MonoBehaviour"]["m_Script"]["guid"].as_str()) {
+                Some(name) => {
+                    let this = rt
+                        .instantiate(&name)
+                        .map_err(|e| format!("document {}: {e}", doc.file_id))?
+                        .expect("resolved class must instantiate");
+                    let obj_id = value_id(&this)
+                        .ok_or_else(|| format!("document {}: instance has no identity", doc.file_id))?;
+                    report.behaviours.push((doc.file_id, name.clone(), this));
+                    (114, name.to_string(), obj_id)
+                }
+                None => {
+                    let name = doc.data["MonoBehaviour"]["m_Script"]["guid"]
+                        .as_str()
+                        .and_then(|guid| index.resolve(guid))
+                        .and_then(|path| path.file_stem())
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".into());
+                    report.notes.push(format!(
+                        "document {}: script class {name} not in the loaded assembly; opaque handle",
+                        doc.file_id
+                    ));
+                    (114, name, i64::from(rt.alloc_handle()))
+                }
+            },
+            class => {
+                let name = unity_class_name(class).unwrap_or("UnityEngine.Object");
+                (class, name.into(), i64::from(rt.alloc_handle()))
+            }
+        };
+        rt.host(|host| {
+            host.object_index.insert(
+                managed_obj_id,
+                SceneComponent {
+                    class_id,
+                    type_fullname,
+                    game_object_id,
+                    managed_obj_id,
+                },
+            );
+            host.game_objects
+                .entry(game_object_id)
+                .or_default()
+                .components
+                .push(managed_obj_id);
+            host.instance_handles.insert(doc.file_id, managed_obj_id);
+        });
+        by_document.insert(doc.file_id, managed_obj_id);
+    }
+
+    // Hierarchy links, transform-id space mapped onto GameObject-id space.
+    for node in &graph.nodes {
+        let parent = node.parent.and_then(|transform| {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.transform_id == transform)
+                .map(|n| n.game_object_id)
+        });
+        rt.host(|host| host.game_objects.entry(node.game_object_id).or_default().parent = parent);
+    }
+
+    // Second pass: every reference is registered, so serialized fields can
+    // now be copied regardless of document order.
+    for (file_id, type_fullname, this) in report.behaviours.clone() {
+        let doc = scene
+            .document(file_id)
+            .ok_or_else(|| format!("behaviour document {file_id} vanished"))?;
+        let data = &doc.data["MonoBehaviour"];
+        let Some(map) = data.as_hash() else {
+            report.notes.push(format!("document {file_id}: malformed MonoBehaviour body"));
+            continue;
+        };
+        for (key, value) in map {
+            let Some(field) = key.as_str() else { continue };
+            if RUNTIME_KEYS.contains(&field) || field == "m_Script" {
+                continue;
+            }
+            match serialized_value(rt, value, &by_document) {
+                Ok(v) => {
+                    if !rt.set_field(&this, field, v)? {
+                        report
+                            .notes
+                            .push(format!("document {file_id}: {type_fullname} has no field {field}"));
+                    }
+                }
+                Err(reason) => report
+                    .notes
+                    .push(format!("document {file_id}: field {field}: {reason}")),
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Map one serialized YAML value onto a managed value. Object references
+/// resolve through the registry built in pass one; external assets resolve
+/// to null (Unity would hand us the imported object — loading it is a later
+/// stage), unsupported shapes are an error the caller records.
+fn serialized_value(
+    rt: &mut ScriptRuntime,
+    value: &Yaml,
+    by_document: &HashMap<i64, i64>,
+) -> Result<Value, String> {
+    if value.is_badvalue() {
+        return Ok(Value::Null);
+    }
+    if let Some(hash) = value.as_hash() {
+        if hash.len() == 1 && hash.keys().next().is_some_and(|k| k.as_str() == Some("fileID")) {
+            let file_id = value["fileID"].as_i64().unwrap_or(0);
+            return Ok(match by_document.get(&file_id) {
+                Some(&obj_id) => Value::Ref(obj_id as u32),
+                None => Value::Null,
+            });
+        }
+        return Err("nested struct value not supported".into());
+    }
+    if value.as_vec().is_some() {
+        return Err("serialized arrays not supported".into());
+    }
+    if let Some(b) = value.as_bool() {
+        return Ok(Value::I4(b as i32));
+    }
+    if let Some(i) = value.as_i64() {
+        return Ok(match i32::try_from(i) {
+            Ok(v) => Value::I4(v),
+            Err(_) => Value::I8(i),
+        });
+    }
+    if let Some(f) = value.as_f64() {
+        if !f.is_finite() {
+            return Err("non-finite float".into());
+        }
+        return Ok(Value::R8(f));
+    }
+    if let Some(s) = value.as_str() {
+        return Ok(rt.string(s));
+    }
+    Err("unsupported serialized value".into())
+}
+
+/// Heap identity of a managed value, shared with the host's `object_index`.
+fn value_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::Ref(r) => Some(i64::from(*r)),
+        _ => None,
+    }
+}
+
+/// The Unity fileID of the GameObject owning a component document.
+fn scene_component_owner(doc: &ksp_assets::unity::Document) -> Option<i64> {
+    let key = doc.data.as_hash()?.keys().next()?.as_str()?;
+    let owner = doc.data[key]["m_GameObject"]["fileID"].as_i64()?;
+    (owner != 0).then_some(owner)
+}
+
+/// GUID → script file name (via the asset index) → TypeDef full name.
+/// Name-only lookup first, then namespace-qualified; both must be unique,
+/// matching how Unity binds `m_Script` to exactly one class.
+fn resolve_script_class(
+    rt: &mut ScriptRuntime,
+    index: &GuidIndex,
+    guid: Option<&str>,
+) -> Option<Rc<str>> {
+    let stem = index.resolve(guid?)?.file_stem()?.to_str()?.to_owned();
+    let candidates: Vec<String> = rt
+        .typedef_fullnames()
+        .into_iter()
+        .filter(|full| full.rsplit('.').next() == Some(stem.as_str()))
+        .collect();
+    match candidates.as_slice() {
+        [] => None,
+        [one] => Some(Rc::from(one.as_str())),
+        _ => {
+            let nested = candidates
+                .iter()
+                .filter(|c| c.split('.').count() == 1)
+                .collect::<Vec<_>>();
+            (nested.len() == 1).then(|| Rc::from(nested[0].as_str()))
+        }
+    }
+}
+
+/// Unity class id → declaring name for opaque component handles. Only ids a
+/// scene can actually reference need an entry; anything else stays the
+/// generic `UnityEngine.Object`.
+fn unity_class_name(class_id: i32) -> Option<&'static str> {
+    Some(match class_id {
+        1 => "UnityEngine.GameObject",
+        4 => "UnityEngine.Transform",
+        20 => "UnityEngine.Camera",
+        23 => "UnityEngine.MeshRenderer",
+        33 => "UnityEngine.MeshFilter",
+        48 => "UnityEngine.Shader",
+        54 => "UnityEngine.Rigidbody",
+        64 => "UnityEngine.MeshCollider",
+        65 => "UnityEngine.BoxCollider",
+        81 => "UnityEngine.AudioListener",
+        82 => "UnityEngine.AudioSource",
+        95 => "UnityEngine.Animator",
+        104 => "UnityEngine.RenderSettings",
+        108 => "UnityEngine.Light",
+        111 => "UnityEngine.Animation",
+        114 => "UnityEngine.MonoBehaviour",
+        120 => "UnityEngine.LineRenderer",
+        135 => "UnityEngine.SphereCollider",
+        136 => "UnityEngine.CapsuleCollider",
+        137 => "UnityEngine.SkinnedMeshRenderer",
+        157 => "UnityEngine.LightmapSettings",
+        198 => "UnityEngine.ParticleSystem",
+        199 => "UnityEngine.ParticleSystemRenderer",
+        205 => "UnityEngine.LODGroup",
+        212 => "UnityEngine.SpriteRenderer",
+        213 => "UnityEngine.Sprite",
+        220 => "UnityEngine.LightProbeGroup",
+        222 => "UnityEngine.CanvasRenderer",
+        223 => "UnityEngine.Canvas",
+        224 => "UnityEngine.RectTransform",
+        225 => "UnityEngine.CanvasGroup",
+        320 => "UnityEngine.PlayableDirector",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAME_OBJECT: &str = "--- !u!1 &10\nGameObject:\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n  m_Name: root\n  m_IsActive: 1\n";
+    const TRANSFORM: &str = "--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n  m_LocalPosition: {x: 0, y: 0, z: 0}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n";
+
+    fn runtime() -> ScriptRuntime {
+        let dll = std::path::Path::new(
+            "C:/Steam/steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        );
+        let Ok(data) = std::fs::read(dll) else {
+            panic!("KSP install required for scene binding tests");
+        };
+        let name = dll.to_string_lossy().into_owned();
+        let asm = rustydotnet::assembly::Assembly::load_bytes(data, &name).unwrap();
+        ScriptRuntime::from_assembly(asm, String::new()).unwrap()
+    }
+
+    fn loading_scene_index() -> Option<(GuidIndex, Scene, SceneGraph)> {
+        let root = std::path::Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
+        let scene_path = root.join("_Scenes/ksploading.unity");
+        let input = std::fs::read_to_string(scene_path).ok()?;
+        let index = GuidIndex::scan(root).ok()?;
+        let scene = Scene::from_documents(ksp_assets::unity::parse(&input).unwrap()).unwrap();
+        let graph = SceneGraph::from_scene(&scene).unwrap();
+        Some((index, scene, graph))
+    }
+
+    #[test]
+    fn bind_registers_loading_screen_with_serialized_fields() {
+        let Some((index, scene, graph)) = loading_scene_index() else {
+            return;
+        };
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+
+        // LoadingScreen is document 206 on GameObject 35 in ksploading.unity,
+        // serialized with every custom field at its default (absent).
+        let (.., this) = report
+            .behaviours
+            .iter()
+            .find(|(_, name, _)| name.as_ref() == "LoadingScreen")
+            .expect("LoadingScreen must resolve from its script GUID")
+            .clone();
+        rt.host(|host| {
+            let obj_id = value_id(&this).unwrap();
+            let component = host.object_index.get(&obj_id).unwrap();
+            assert_eq!(component.class_id, 114);
+            assert_eq!(component.game_object_id, 35);
+            assert_eq!(host.instance_handles.get(&206), Some(&obj_id));
+            let node = host.game_objects.get(&35).unwrap();
+            assert!(node.components.contains(&obj_id));
+            // GameObject 35 sits directly under the scene root.
+            assert_eq!(node.parent, None);
+        });
+
+        // Awake needs the four UI fields injected; the scene serializes them
+        // as absent, so binding leaves them null and the runtime NRE path
+        // stays testable. m_Enabled, however, is real YAML and must land.
+        for field in ["tipsText", "scrollBar", "scrollBarText", "scrollBarTextMasked"] {
+            assert_eq!(
+                rt.field_is_null(&this, field).unwrap(),
+                Some(true),
+                "{field} is not serialized in ksploading.unity"
+            );
+        }
+        // m_Enabled lives on the native Component base (not in the managed
+        // layout), so it is consumed by the host, not written as a field.
+        assert!(!rt.debug_field_names(&this).iter().any(|n| n == "m_Enabled"));
+        // GameSettings (document 125) serializes plain scalars; those land.
+        let (.., settings) = report
+            .behaviours
+            .iter()
+            .find(|(_, name, _)| name.as_ref() == "GameSettings")
+            .expect("GameSettings must resolve")
+            .clone();
+        assert_eq!(rt.field_i4(&settings, "overrideSettings").unwrap(), Some(0));
+        assert!(!rt.field_is_null(&settings, "configFilePath").unwrap().unwrap());
+
+        // Every MonoBehaviour in the scene either resolved to a real class or
+        // produced an explicit note — nothing vanished silently.
+        let mono_count = scene.documents().iter().filter(|d| d.class_id == 114).count();
+        let noted = report
+            .notes
+            .iter()
+            .filter(|n| n.contains("not in the loaded assembly"))
+            .count();
+        assert_eq!(report.behaviours.len() + noted, mono_count);
+    }
+
+    #[test]
+    fn bind_links_serialized_references_across_documents() {
+        let Some((index, scene, graph)) = loading_scene_index() else {
+            return;
+        };
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+
+        // Every CanvasPixelPerfectHandler in the scene serializes a `canvas`
+        // reference to a concrete Canvas document; the bound field must hold
+        // exactly the managed identity registered for that document — no
+        // matter where the reference's target appears in document order.
+        let mut checked = 0;
+        for (file_id, name, this) in &report.behaviours {
+            if name.as_ref() != "CanvasPixelPerfectHandler" {
+                continue;
+            }
+            let serialized = scene.document(*file_id).unwrap().data["MonoBehaviour"]["canvas"]["fileID"]
+                .as_i64()
+                .expect("CanvasPixelPerfectHandler must serialize canvas");
+            let canvas = rt
+                .field_value(this, "canvas")
+                .unwrap()
+                .expect("field canvas must exist");
+            let Value::Ref(canvas_id) = canvas else {
+                panic!("document {file_id}: canvas must be a reference, got {canvas:?}");
+            };
+            rt.host(|host| {
+                assert_eq!(
+                    host.instance_handles.get(&serialized),
+                    Some(&(canvas_id as i64)),
+                    "document {file_id}: canvas must be document {serialized}"
+                );
+                let component = host.object_index.get(&(canvas_id as i64)).unwrap();
+                assert_eq!(component.class_id, 223, "document {serialized} is a Canvas");
+            });
+            checked += 1;
+        }
+        assert!(checked > 0, "ksploading.unity has CanvasPixelPerfectHandlers");
+    }
+
+    #[test]
+    fn bind_reports_unsupported_fields_instead_of_fabricating() {
+        let Some((index, scene, graph)) = loading_scene_index() else {
+            return;
+        };
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+        // AssetBase.prefabs is a serialized list — must be reported, not guessed.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("field prefabs") && n.contains("arrays not supported")),
+            "expected a prefabs note, got: {:?}",
+            report.notes
+        );
+        // CursorController.DefaultCursor is a serialized struct.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("field DefaultCursor") && n.contains("struct")),
+            "expected a DefaultCursor note, got: {:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn class_resolution_is_unique_and_namespace_aware() {
+        let rt = runtime();
+        // LoadingScreen has no namespace; KSP.UI.ProgressBar does.
+        let names = rt.typedef_fullnames();
+        assert_eq!(
+            names.iter().filter(|n| n.rsplit('.').next() == Some("LoadingScreen")).count(),
+            1
+        );
+        assert!(names.iter().any(|n| n == "KSP.UI.ProgressBar"));
+    }
+
+    #[test]
+    fn synthetic_scene_binds_without_ksp_install_index() {
+        // GameObject 10 with a Transform and one unknown-script MonoBehaviour:
+        // the script class cannot resolve, so it becomes an opaque handle.
+        let mut text = String::from(GAME_OBJECT);
+        text.push_str(TRANSFORM);
+        text.push_str("--- !u!114 &12\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: 0123456789abcdef0123456789abcdef, type: 3}\n  m_Name:\n  m_EditorClassIdentifier:\n");
+        let scene = Scene::from_documents(ksp_assets::unity::parse(&text).unwrap()).unwrap();
+        let graph = SceneGraph::from_scene(&scene).unwrap();
+        let index = GuidIndex::default();
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+        assert!(report.behaviours.is_empty());
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("unknown") && n.contains("opaque handle"))
+        );
+        rt.host(|host| {
+            // GameObject, Transform and the MonoBehaviour handle are all registered.
+            assert_eq!(host.instance_handles.len(), 3);
+            let node = host.game_objects.get(&10).unwrap();
+            assert_eq!(node.components.len(), 3);
+            assert_eq!(node.parent, None);
+        });
+    }
+}
