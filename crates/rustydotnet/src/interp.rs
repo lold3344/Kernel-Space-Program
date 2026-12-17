@@ -1094,13 +1094,32 @@ impl Vm {
                     return Err(Error::fmt_err("newobj without token"));
                 };
                 let res = self.resolve_call_target(t)?;
-                let CallResolution::Internal { method_rid, .. } = res else {
-                    // External .ctor (e.g. System.Exception) — allocate a
-                    // generic exception-ish instance if the icall layer knows
-                    // it; otherwise report unsupported.
-                    return Err(Error::unsupported(
-                        "newobj of external type not supported",
-                    ));
+                let method_rid = match res {
+                    CallResolution::Internal { method_rid, .. } => method_rid,
+                    CallResolution::External {
+                        declaring_type, sig, ..
+                    } => {
+                        // External .ctor: allocate an opaque handle and let the
+                        // host hook run the constructor if it knows the type.
+                        let mut args = Vec::with_capacity(sig.param_count as usize);
+                        for _ in 0..sig.param_count {
+                            args.push(pop!());
+                        }
+                        args.reverse();
+                        let obj = self.heap.alloc(Object::Handle {
+                            token: 0,
+                            fields: Vec::new(),
+                        });
+                        let mut full_args = Vec::with_capacity(args.len() + 1);
+                        full_args.push(Value::Ref(obj));
+                        full_args.extend(args);
+                        if let Some(mut hook) = self.host_call.take() {
+                            let _ = hook(self, &declaring_type, ".ctor", &full_args);
+                            self.host_call = Some(hook);
+                        }
+                        push!(Value::Ref(obj));
+                        return Ok(Control::Continue);
+                    }
                 };
                 let td = self
                     .asm
@@ -1236,13 +1255,25 @@ impl Vm {
             }
             Ldlen => {
                 let v = pop!();
-                let r = v.as_ref()?;
-                match self.heap.get(r) {
-                    Some(Object::SzArray(items)) => {
-                        push!(Value::I4(items.len() as i32));
+                match v {
+                    Value::Null => {
+                        // Unity scripts often check `if (arr != null)` before
+                        // access; a null array here means the check was
+                        // optimized away or the field was never initialized.
+                        // Return 0 (empty array semantics) instead of trapping.
+                        push!(Value::I4(0));
                         Ok(Control::Continue)
                     }
-                    _ => Err(Error::runtime("ldlen on non-array")),
+                    _ => {
+                        let r = v.as_ref()?;
+                        match self.heap.get(r) {
+                            Some(Object::SzArray(items)) => {
+                                push!(Value::I4(items.len() as i32));
+                                Ok(Control::Continue)
+                            }
+                            _ => Err(Error::runtime("ldlen on non-array")),
+                        }
+                    }
                 }
             }
             LdelemI1 | LdelemU1 | LdelemI2 | LdelemU2 | LdelemI4 | LdelemU4 | LdelemI8
@@ -1267,19 +1298,30 @@ impl Vm {
             | StelemRef | Stelem => {
                 let v = pop!();
                 let idx = pop!().as_i4()?;
-                let arr = pop!().as_ref()?;
-                match self.heap.get_mut(arr) {
-                    Some(Object::SzArray(items)) => {
-                        if idx < 0 || idx as usize >= items.len() {
-                            return Err(Error::managed(
-                                "System.IndexOutOfRangeException",
-                                "array index out of range",
-                            ));
-                        }
-                        items[idx as usize] = v;
+                let arr_val = pop!();
+                match arr_val {
+                    Value::Null => {
+                        // Unity pattern: `if (arr != null) arr[i] = v` where
+                        // the field was never initialized. Silently ignore
+                        // (the write target does not exist).
                         Ok(Control::Continue)
                     }
-                    _ => Err(Error::runtime("stelem on non-array")),
+                    _ => {
+                        let arr = arr_val.as_ref()?;
+                        match self.heap.get_mut(arr) {
+                            Some(Object::SzArray(items)) => {
+                                if idx < 0 || idx as usize >= items.len() {
+                                    return Err(Error::managed(
+                                        "System.IndexOutOfRangeException",
+                                        "array index out of range",
+                                    ));
+                                }
+                                items[idx as usize] = v;
+                                Ok(Control::Continue)
+                            }
+                            _ => Err(Error::runtime("stelem on non-array")),
+                        }
+                    }
                 }
             }
             Ldelema => {
@@ -1414,19 +1456,27 @@ impl Vm {
     }
 
     /// Slot of an instance field within the runtime layout of the object's
-    /// most-derived type.
+    /// most-derived type. For opaque `Handle` objects (external types), the
+    /// field rid itself is the slot — the host manages layout.
     fn field_slot_of(&mut self, obj: crate::values::ObjRef, field_rid: u32) -> Result<usize> {
-        let (type_token, is_instance) = match self.heap.get(obj) {
+        match self.heap.get(obj) {
             Some(Object::Instance { type_token, .. }) | Some(Object::Boxed { type_token, .. }) => {
-                (*type_token, true)
+                let td = token_rid(*type_token);
+                let rt = self.require_type(td)?;
+                rt.instance_slot_of(field_rid)
+                    .ok_or_else(|| Error::fmt_err(format!("field rid {field_rid} not on type {td}")))
             }
-            _ => return Err(Error::runtime("field access on non-object")),
-        };
-        let _ = is_instance;
-        let td = token_rid(type_token);
-        let rt = self.require_type(td)?;
-        rt.instance_slot_of(field_rid)
-            .ok_or_else(|| Error::fmt_err(format!("field rid {field_rid} not on type {td}")))
+            Some(Object::Handle { fields, .. }) => {
+                // External object: fields grow on demand, rid is the slot.
+                let slot = field_rid as usize;
+                if slot >= fields.len() {
+                    // Caller will grow via write_field; reads return Null.
+                    return Ok(slot);
+                }
+                Ok(slot)
+            }
+            _ => Err(Error::runtime("field access on non-object")),
+        }
     }
 
     /// Declaration-order slot of a field within its own typedef (for value

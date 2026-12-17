@@ -186,58 +186,6 @@ pub struct Canvas {
     pub diagnostics: Vec<String>,
 }
 
-/// Настоящий загрузочный экран KSP: чёрный фон, логотип по центру,
-/// прогресс-бар снизу. Используется вместо сломанного экспорта ksploading.
-pub fn loading_screen(out: &mut Canvas, font_path: &Path) {
-    out.elements.clear();
-    out.fonts.clear();
-    out.textures.clear();
-    out.diagnostics.clear();
-    out.diagnostics.push("canvas: programmatic loading screen".into());
-
-    // Шрифт из KSP install.
-    let font_id = match Glyphs::load(font_path) {
-        Ok(g) => {
-            out.fonts.push(g);
-            0
-        }
-        Err(e) => {
-            out.diagnostics.push(format!("loading screen font: {e}"));
-            return;
-        }
-    };
-
-    // Логотип KSP по центру (текст-заменитель спрайта).
-    let center = vec![RectTransformLayout {
-        anchor_min: [0.5, 0.5],
-        anchor_max: [0.5, 0.5],
-        anchored_position: [0.0, 0.0],
-        size_delta: [500.0, 100.0],
-        pivot: [0.5, 0.5],
-    }];
-    out.elements.push(Element {
-        id: -1,
-        parent_chain: center,
-        graphic: Graphic::Text("KERBAL SPACE PROGRAM".into(), 48.0, font_id),
-        color: [1.0, 1.0, 1.0, 1.0],
-    });
-
-    // Прогресс-бар снизу (фон).
-    let bar_bg = vec![RectTransformLayout {
-        anchor_min: [0.5, 0.0],
-        anchor_max: [0.5, 0.0],
-        anchored_position: [0.0, 80.0],
-        size_delta: [400.0, 20.0],
-        pivot: [0.5, 0.5],
-    }];
-    out.elements.push(Element {
-        id: -2,
-        parent_chain: bar_bg,
-        graphic: Graphic::Text("Loading...".into(), 18.0, font_id),
-        color: [0.6, 0.6, 0.6, 1.0],
-    });
-}
-
 impl Canvas {
     pub fn collect(assets: &SceneAssets, index: &GuidIndex) -> Self {
         let mut result = Self::default();
@@ -248,22 +196,12 @@ impl Canvas {
             .filter(|c| c.kind == ComponentKind::Canvas)
             .count();
         result.diagnostics.push(format!(
-            "Canvas::collect: {canvases} canvases, {} UI components, {} graph nodes",
+            "Canvas::collect: {canvases} canvases, {} UI components, {} documents",
             assets.ui.components.len(),
-            assets.graph.nodes.len()
+            assets.documents.documents().len()
         ));
-        let nodes: HashMap<_, _> = assets
-            .graph
-            .nodes
-            .iter()
-            .map(|n| (n.game_object_id, n))
-            .collect();
-        let parents: HashMap<_, _> = assets
-            .graph
-            .nodes
-            .iter()
-            .map(|n| (n.transform_id, n))
-            .collect();
+
+        // Canvas map: GameObject file_id → (enabled, is_world_space, sort_order).
         let canvases: HashMap<_, _> = assets
             .ui
             .components
@@ -281,6 +219,61 @@ impl Canvas {
                 ))
             })
             .collect();
+
+        // KSP's UI is often parented to a Canvas at runtime by scripts
+        // (UIMasterController). Statically, many elements' transform chain
+        // does not reach a Canvas. Fallback: if there's exactly one active
+        // screen-space Canvas in the scene, treat all orphaned UI as its
+        // children (Unity would do the same after script-driven reparenting).
+        // KSP's UI is often parented to a Canvas at runtime by scripts
+        // (UIMasterController). Statically, many elements' transform chain
+        // does not reach a Canvas. Fallback: use the first active screen-space
+        // Canvas as the default parent for orphaned UI elements.
+        let default_canvas: Option<i64> = canvases
+            .iter()
+            .filter(|(_, (enabled, world, _))| *enabled && !*world)
+            .min_by_key(|(_, (_, _, sort))| *sort)
+            .map(|(id, _)| *id);
+
+        // Transform lookup by file_id: both Transform (4) and RectTransform (224).
+        // The hierarchy walks through both; only RectTransform contributes layout.
+        let transforms: HashMap<i64, (bool, &yaml_rust2::Yaml)> = assets
+            .documents
+            .documents()
+            .iter()
+            .filter(|d| d.class_id == 4 || d.class_id == 224)
+            .map(|d| {
+                let is_rect = d.class_id == 224;
+                let key = if is_rect { "RectTransform" } else { "Transform" };
+                (d.file_id, (is_rect, &d.data[key]))
+            })
+            .collect();
+
+        // Transform file_id → owning GameObject file_id.
+        let transform_owner: HashMap<i64, i64> = assets
+            .documents
+            .documents()
+            .iter()
+            .filter(|d| d.class_id == 4 || d.class_id == 224)
+            .filter_map(|d| {
+                let key = if d.class_id == 4 { "Transform" } else { "RectTransform" };
+                let owner = &d.data[key]["m_GameObject"]["fileID"];
+                owner.as_i64().map(|go| (d.file_id, go))
+            })
+            .collect();
+
+        // GameObject file_id → its RectTransform file_id (if any).
+        let go_to_rect: HashMap<i64, i64> = assets
+            .documents
+            .documents()
+            .iter()
+            .filter(|d| d.class_id == 224)
+            .filter_map(|d| {
+                let go = d.data["RectTransform"]["m_GameObject"]["fileID"].as_i64()?;
+                Some((go, d.file_id))
+            })
+            .collect();
+
         let mut sorted = Vec::new();
         let mut textures = HashMap::new();
         let mut fonts = HashMap::new();
@@ -288,14 +281,9 @@ impl Canvas {
         let mut drop_disabled = 0usize;
         let mut drop_chain = 0usize;
         let mut drop_graphic = 0usize;
+
         for component in &assets.ui.components {
-            let Some(node) = component
-                .game_object
-                .as_ref()
-                .and_then(|r| nodes.get(&r.file_id))
-                .copied()
-                .filter(|n| n.active_in_hierarchy)
-            else {
+            let Some(go_id) = component.game_object.as_ref().map(|r| r.file_id) else {
                 drop_no_node += 1;
                 continue;
             };
@@ -304,38 +292,90 @@ impl Canvas {
                 continue;
             }
             let raw = &component.raw["MonoBehaviour"];
+
+            // Walk up RectTransform hierarchy via m_Father, starting from the
+            // GameObject's RectTransform. Collect layout until a Canvas is hit.
             let mut chain = Vec::new();
             let mut order = Vec::new();
-            let mut current = node;
-            // Walk up the transform hierarchy collecting RectTransform layout
-            // until a Canvas is reached. Intermediate plain Transforms do not
-            // contribute layout but must not break the search.
+            let mut current_rt = go_to_rect.get(&go_id).copied();
             let canvas_order = loop {
-                if let Some(&(enabled, world, sort)) = canvases.get(&current.game_object_id) {
+                let Some(rt_id) = current_rt else {
+                    break None;
+                };
+                let Some((is_rect, rt)) = transforms.get(&rt_id) else {
+                    break None;
+                };
+                // Check if this GameObject owns a Canvas.
+                if let Some(go) = transform_owner.get(&rt_id)
+                    && let Some(&(enabled, world, sort)) = canvases.get(go)
+                {
                     if world {
                         if enabled && component.kind == ComponentKind::Text {
                             result.diagnostics.push(format!(
                                 "UI text {}: unsupported World Space Canvas {}",
-                                component.file_id, current.game_object_id
+                                component.file_id, go
                             ));
                         }
                         break None;
                     }
                     break enabled.then_some(sort);
                 }
-                if let Some(raw) = &current.rect_transform
-                    && let Ok(layout) = RectTransformLayout::from_yaml(raw)
-                {
-                    chain.push(layout);
-                    order.push(raw["m_RootOrder"].as_i64().unwrap_or(0));
+                // Collect layout only from RectTransform; plain Transform is pass-through.
+                if *is_rect {
+                    if let Ok(layout) = RectTransformLayout::from_yaml(rt) {
+                        chain.push(layout);
+                        order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
+                    }
                 }
-                let Some(parent) = current.parent.and_then(|id| parents.get(&id)) else {
-                    break None;
-                };
-                current = parent;
+                // Move to parent transform (any type).
+                current_rt = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0);
+            };
+            let canvas_order = match canvas_order {
+                Some(o) => Some(o),
+                None => default_canvas.map(|sort| {
+                    // Orphaned UI: KSP reparents to Canvas at runtime via scripts.
+                    // Use element's own RectTransform only (chain so far) and the
+                    // canvas sort order. Skip full hierarchy walk.
+                    chain.clear();
+                    order.clear();
+                    if let Some(rt_id) = go_to_rect.get(&go_id)
+                        && let Some((true, rt)) = transforms.get(rt_id)
+                        && let Ok(layout) = RectTransformLayout::from_yaml(rt)
+                    {
+                        chain.push(layout);
+                        order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
+                    }
+                    chain.reverse();
+                    order.reverse();
+                    sort
+                }),
             };
             let Some(canvas_order) = canvas_order else {
                 drop_chain += 1;
+                if drop_chain <= 3 {
+                    let mut trace = format!("UI {} chain broken:", component.file_id);
+                    let mut rt = go_to_rect.get(&go_id).copied();
+                    for _ in 0..10 {
+                        let Some(id) = rt else { trace.push_str(" → [no rt]"); break };
+                        trace.push_str(&format!(" → t:{id}"));
+                        match transforms.get(&id) {
+                            None => { trace.push_str("[missing]"); break }
+                            Some((is_rect, r)) => {
+                                let father = r["m_Father"]["fileID"].as_i64().unwrap_or(0);
+                                trace.push_str(&format!("({}father:{father})", if *is_rect { "R," } else { "" }));
+                                if let Some(go) = transform_owner.get(&id) {
+                                    trace.push_str(&format!("[go:{go}]"));
+                                    if canvases.contains_key(go) {
+                                        trace.push_str("[CANVAS]");
+                                        break;
+                                    }
+                                }
+                                rt = if father == 0 { None } else { Some(father) };
+                            }
+                        }
+                    }
+                    result.diagnostics.push(trace);
+                }
                 continue;
             };
             chain.reverse();

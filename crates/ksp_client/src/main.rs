@@ -334,16 +334,17 @@ impl LoadedScene {
         index: &GuidIndex,
         proxy: &EventLoopProxy<LoadEvent>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let out_root = Path::new(r"C:\Users\lold\Documents\GitHub\unity-to-rust-tools\out");
-        let stem = name.strip_suffix(".unity").unwrap_or(name);
-        let scene = load_stage(proxy, &format!("{name} exported scene"), || {
-            ksp_assets::exported::load_exported_scene(
-                &out_root.join(stem).join(format!("{stem}.full.json")),
-            )
+        let root = ksp_assets::install_root()
+            .ok_or_else(|| format!("{name}: KSP install root not found"))?;
+        let path = root.join("Assets/_Scenes").join(name);
+        let scene = load_stage(proxy, &format!("{name} scene"), || {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            ksp_assets::unity::Scene::from_documents(ksp_assets::unity::parse_as(&text, name)?)
         })
         .map_err(|error| format!("{name}: {error}"))?;
         let _ = proxy.send_event(LoadEvent::Progress(format!(
-            "{name}: loaded {} exported documents",
+            "{name}: loaded {} documents",
             scene.documents().len()
         )));
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
@@ -354,9 +355,6 @@ impl LoadedScene {
             })
         })?;
         let canvas = canvas::Canvas::collect(&assets, index);
-        for diag in &canvas.diagnostics {
-            let _ = proxy.send_event(LoadEvent::Progress(diag.clone()));
-        }
         for diagnostic in &canvas.diagnostics {
             let _ = proxy.send_event(LoadEvent::Progress(diagnostic.clone()));
         }
@@ -533,6 +531,24 @@ fn build_ui(
     hits.clear();
     if w <= 0. || h <= 0. {
         return;
+    }
+    if !scene.canvas.elements.is_empty() && images.is_empty() {
+        eprintln!(
+            "build_ui: {} elements, {} canvas textures, {} fonts, {} font textures",
+            scene.canvas.elements.len(),
+            textures.canvas.len(),
+            scene.canvas.fonts.len(),
+            textures.fonts.len()
+        );
+        for (i, el) in scene.canvas.elements.iter().take(5).enumerate() {
+            let kind = match &el.graphic {
+                Graphic::Image(t) => format!("Image({t})"),
+                Graphic::Text(t, _, f) => format!("Text({:?}, font {f})", &t[..t.len().min(20)]),
+                Graphic::Button { .. } => "Button".into(),
+            };
+            let r = el.rect(w, h);
+            eprintln!("  element {i}: {} at ({},{}) {}x{}", kind, r.x, r.y, r.width, r.height);
+        }
     }
     for (index, element) in scene.canvas.elements.iter().enumerate() {
         let bounds = element.rect(w, h);
@@ -972,9 +988,12 @@ mod tests {
         let Some(root) = ksp_assets::install_root() else { return };
         let index = ksp_assets::guid::GuidIndex::scan(root.join("Assets")).unwrap();
         for scene_name in ["ksploading", "kspMainMenu"] {
-            let out = std::path::Path::new(r"C:\Users\lold\Documents\GitHub\unity-to-rust-tools\out");
-            let scene = ksp_assets::exported::load_exported_scene(
-                &out.join(scene_name).join(format!("{scene_name}.full.json")),
+            let path = root
+                .join("Assets/_Scenes")
+                .join(format!("{scene_name}.unity"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let scene = ksp_assets::unity::Scene::from_documents(
+                ksp_assets::unity::parse_as(&text, &format!("{scene_name}.unity")).unwrap(),
             )
             .unwrap();
             let assets = ksp_assets::SceneAssets::collect(&scene, &index, |_, _| {}).unwrap();

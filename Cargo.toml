@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/ksp_assets", "crates/ksp_core", "crates/ksp_render", "crates/ksp_launcher", "crates/ksp_client", "crates/rustydotnet"]
-default-members = [".", "crates/ksp_client"]
+default-members = ["crates/ksp_client"]
 resolver = "3"
 
 # Shared lint policy for every member crate (opt-in via `lints.workspace = true`).
@@ -17,10 +17,3 @@ all = { level = "warn", priority = -1 }
 correctness = "deny"
 suspicious = "deny"
 perf = "warn"
-
-[package]
-name = "kernel-space-program"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]

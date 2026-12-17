@@ -100,7 +100,10 @@ impl UnityHost {
     fn alloc_opaque_handle(&mut self, vm: &mut Vm) -> rustydotnet::values::ObjRef {
         let token = self.next_handle as u32;
         self.next_handle -= 1;
-        vm.heap.alloc(rustydotnet::heap::Object::Handle { token })
+        vm.heap.alloc(rustydotnet::heap::Object::Handle {
+            token,
+            fields: Vec::new(),
+        })
     }
 
     /// Build the rustydotnet host hook. The returned closure is stored in

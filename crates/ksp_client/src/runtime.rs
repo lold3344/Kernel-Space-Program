@@ -112,7 +112,10 @@ impl ScriptRuntime {
     /// Identity only: it carries a scene component's Unity instance id so
     /// host icalls can map it back, and it is guaranteed non-null.
     pub fn alloc_handle(&mut self) -> rustydotnet::values::ObjRef {
-        self.vm.heap.alloc(Object::Handle { token: 0 })
+        self.vm.heap.alloc(Object::Handle {
+            token: 0,
+            fields: Vec::new(),
+        })
     }
 
     /// Borrow the shared Unity host state (registry, effects). The closure
