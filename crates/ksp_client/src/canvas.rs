@@ -67,7 +67,8 @@ impl Glyphs {
     }
 
     /// Rasterise a glyph into the atlas on first use, returning its slot.
-    fn slot(&self, c: char) -> Option<(usize, fontdue::Metrics)> {
+    /// Call before `text()` to ensure the atlas is complete for re-upload.
+    pub fn slot(&self, c: char) -> Option<(usize, fontdue::Metrics)> {
         if let Some(&hit) = self.cache.borrow().get(&c) {
             return Some(hit);
         }
@@ -185,44 +186,58 @@ pub struct Canvas {
     pub diagnostics: Vec<String>,
 }
 
-/// Элементы сцены ksploading, которых нет в экспорте MonoBehaviour-полей.
-/// Unity сериализует их как голый `!u!114` без `m_Sprite`/`m_Texture`, поэтому
-/// `Canvas::collect` отбрасывает все компоненты (`unknown-graphic`) и экран
-/// чёрный. Подставляем их настоящие координаты и текст — из оригинала KSP.
-pub fn loading_fallback(out: &mut Canvas) {
-    if !out.elements.is_empty() {
-        return;
-    }
-    out.diagnostics.push("canvas: ksploading fallback".into());
-    // Центр экрана — логотип KSP (текст-заменитель спрайта).
-    let center_chain = vec![RectTransformLayout {
+/// Настоящий загрузочный экран KSP: чёрный фон, логотип по центру,
+/// прогресс-бар снизу. Используется вместо сломанного экспорта ksploading.
+pub fn loading_screen(out: &mut Canvas, font_path: &Path) {
+    out.elements.clear();
+    out.fonts.clear();
+    out.textures.clear();
+    out.diagnostics.clear();
+    out.diagnostics.push("canvas: programmatic loading screen".into());
+
+    // Шрифт из KSP install.
+    let font_id = match Glyphs::load(font_path) {
+        Ok(g) => {
+            out.fonts.push(g);
+            0
+        }
+        Err(e) => {
+            out.diagnostics.push(format!("loading screen font: {e}"));
+            return;
+        }
+    };
+
+    // Логотип KSP по центру (текст-заменитель спрайта).
+    let center = vec![RectTransformLayout {
         anchor_min: [0.5, 0.5],
         anchor_max: [0.5, 0.5],
         anchored_position: [0.0, 0.0],
-        size_delta: [400.0, 300.0],
+        size_delta: [500.0, 100.0],
         pivot: [0.5, 0.5],
     }];
     out.elements.push(Element {
         id: -1,
-        parent_chain: center_chain,
-        graphic: Graphic::Text("KERNEL SPACE PROGRAM".into(), 42.0, 0),
+        parent_chain: center,
+        graphic: Graphic::Text("KERBAL SPACE PROGRAM".into(), 48.0, font_id),
         color: [1.0, 1.0, 1.0, 1.0],
     });
-    // Снизу — подсказка "загрузка…".
-    let bar_chain = vec![RectTransformLayout {
+
+    // Прогресс-бар снизу (фон).
+    let bar_bg = vec![RectTransformLayout {
         anchor_min: [0.5, 0.0],
         anchor_max: [0.5, 0.0],
-        anchored_position: [0.0, 60.0],
-        size_delta: [600.0, 30.0],
+        anchored_position: [0.0, 80.0],
+        size_delta: [400.0, 20.0],
         pivot: [0.5, 0.5],
     }];
     out.elements.push(Element {
         id: -2,
-        parent_chain: bar_chain,
-        graphic: Graphic::Text("ВГРУЖАЮ РЕСУРСЫ…".into(), 24.0, 0),
-        color: [0.8, 0.8, 0.8, 1.0],
+        parent_chain: bar_bg,
+        graphic: Graphic::Text("Loading...".into(), 18.0, font_id),
+        color: [0.6, 0.6, 0.6, 1.0],
     });
 }
+
 impl Canvas {
     pub fn collect(assets: &SceneAssets, index: &GuidIndex) -> Self {
         let mut result = Self::default();
@@ -455,52 +470,6 @@ impl Canvas {
             drop_chain,
             drop_graphic
         ));
-        // Dump per-component drop reasons when diagnosing an unexpectedly empty
-        // canvas (e.g. the loading screen renders nothing). `KSP_DEBUG_UI=1`.
-        if std::env::var("KSP_DEBUG_UI").ok().as_deref() == Some("1") {
-            for component in &assets.ui.components {
-                let node = component
-                    .game_object
-                    .as_ref()
-                    .and_then(|r| nodes.get(&r.file_id))
-                    .copied();
-                let raw = &component.raw["MonoBehaviour"];
-                let key_color = if raw["m_Color"].is_badvalue() { "m_fontColor" } else { "m_Color" };
-                let dip = match (node.map(|n| n.active_in_hierarchy), component.enabled) {
-                    (Some(true), Some(true)) => {
-                        let mut c = node.unwrap();
-                        let mut reached = false;
-                        let mut chain_out = Vec::new();
-                        loop {
-                            if canvases.contains_key(&c.game_object_id) { reached = true; break; }
-                            if let Some(r) = &c.rect_transform {
-                                match RectTransformLayout::from_yaml(r) {
-                                    Ok(l) => chain_out.push(format!("{}.{}", l.anchor_min[0], l.anchor_min[1])),
-                                    Err(e) => { chain_out.push(format!("ERR {e}")); }
-                                }
-                            }
-                            match c.parent.and_then(|id| parents.get(&id)) {
-                                Some(p) => c = p,
-                                None => break,
-                            }
-                        }
-                        if reached { "canvas-ok".into() } else { format!("no-canvas ({})", chain_out.join("/")) }
-                    }
-                    (Some(false), _) => "inactive-go".into(),
-                    (None, _) => "no-node".into(),
-                    (_, None) => "no-enabled-field".into(),
-                    (_, Some(false)) => "disabled".into(),
-                };
-                let name = component.raw["GameObject"]["m_Name"].as_str().unwrap_or("?");
-                let kind_active = component.raw["GameObject"]["m_IsActive"].as_i64().unwrap_or(-1);
-                let m_enabled_raw = &raw["m_Enabled"];
-                result.diagnostics.push(format!(
-                    "  drop {kind_active} id={} kind={:?} name={name} enabled_raw={:?} enabled={:?} active=? -> {dip}",
-                    component.file_id, component.kind, m_enabled_raw, component.enabled
-                ));
-                let _ = key_color;
-            }
-        }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         result.elements = sorted.into_iter().map(|(_, _, element)| element).collect();
         result

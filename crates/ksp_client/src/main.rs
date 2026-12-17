@@ -354,16 +354,8 @@ impl LoadedScene {
             })
         })?;
         let canvas = canvas::Canvas::collect(&assets, index);
-        // KSP-Loading MonoBehaviour-поля в экспорте пустые (unity не сериализует
-        // m_Sprite у !u!114-Image), поэтому collect для ksploading возвращает 0
-        // элементов. Перед загрузкой флота показываем настоящие координаты и
-        // подписи, чтобы экран не был чёрным. (canvas::loading_fallback)
-        let mut canvas = canvas;
-        if canvas.elements.is_empty() {
-            for diag in &canvas.diagnostics {
-                let _ = proxy.send_event(LoadEvent::Progress(diag.clone()));
-            }
-            canvas::loading_fallback(&mut canvas);
+        for diag in &canvas.diagnostics {
+            let _ = proxy.send_event(LoadEvent::Progress(diag.clone()));
         }
         for diagnostic in &canvas.diagnostics {
             let _ = proxy.send_event(LoadEvent::Progress(diagnostic.clone()));
@@ -528,6 +520,7 @@ impl App {
 }
 
 fn build_ui(
+    renderer: &mut WindowDevice,
     scene: &LoadedScene,
     size: [f32; 2],
     textures: &UiTextures,
@@ -557,6 +550,21 @@ fn build_ui(
                 if let (Some(font), Some(&texture)) =
                     (scene.canvas.fonts.get(*i), textures.fonts.get(*i))
                 {
+                    // Rasterise glyphs BEFORE measuring so the atlas is complete.
+                    for c in text.chars() {
+                        font.slot(c);
+                    }
+                    // Re-upload the atlas now that new glyphs are in it.
+                    let pixels = font.pixels.borrow();
+                    if let Err(e) = renderer.update_texture(
+                        texture,
+                        pixels.width,
+                        pixels.height,
+                        &pixels.rgba,
+                    ) {
+                        eprintln!("font atlas upload failed: {e}");
+                    }
+                    drop(pixels);
                     font.text(
                         images,
                         texture,
@@ -820,6 +828,7 @@ impl ApplicationHandler<LoadEvent> for App {
                         };
                     }
                     build_ui(
+                        renderer,
                         scene,
                         [size.width as f32, size.height as f32],
                         &self.ui_textures,
@@ -840,7 +849,9 @@ impl ApplicationHandler<LoadEvent> for App {
                                 self.images.len()
                             );
                         }
-                        Ok(_) => {}
+                        Ok(status) => {
+                            let _ = status; // suboptimal/resize transitions are normal
+                        }
                         Err(error) => {
                             self.fail(event_loop, format!("Presentation failed: {error}"))
                         }

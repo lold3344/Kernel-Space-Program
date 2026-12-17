@@ -502,6 +502,32 @@ impl WindowDevice {
         self.scenes.push(SceneEntry { gpu: Some(gpu) });
         Ok(handle)
     }
+    /// Re-upload RGBA pixels into an existing scene texture (same dimensions).
+    /// Used by the font atlas, which rasterises glyphs after the initial upload.
+    pub fn update_texture(
+        &mut self,
+        handle: SceneHandle,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), WindowError> {
+        if self.unusable {
+            return Err(WindowError::Unusable);
+        }
+        let entry = self
+            .scenes
+            .get_mut(handle.index)
+            .filter(|e| e.gpu.is_some())
+            .ok_or(WindowError::InvalidScene)?;
+        unsafe {
+            entry
+                .gpu
+                .as_mut()
+                .expect("checked above")
+                .update_texture(self.queue, self.queue_family_index, width, height, rgba)
+        }
+        .map_err(WindowError::Scene)
+    }
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
     }
@@ -561,6 +587,8 @@ impl WindowDevice {
     fn recreate(&mut self) -> Result<(), WindowError> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
+            // Минимизация: не трогаем старые ресурсы; на валидном размере они
+            // пересоздадутся. needs_resize остаётся true.
             return Ok(());
         }
         let caps = unsafe {
@@ -804,10 +832,6 @@ impl WindowDevice {
                 )
             }?;
             self.render_pass_format = chosen.format;
-            self.overlay = Some(
-                unsafe { Overlay::new(&self.device, self.render_pass) }
-                    .map_err(WindowError::Scene)?,
-            );
             // Rebind existing GPU buffers to the new render pass by rebuilding
             // only their pipelines — no vertex/texture re-upload.
             for entry in &mut self.scenes {
@@ -816,6 +840,15 @@ impl WindowDevice {
                         .map_err(WindowError::Scene)?;
                 }
             }
+        }
+        // `destroy_swapchain` drops the overlay, but the format path above
+        // recreates it only when the surface format changed. On a plain resize
+        // (same format) the overlay would stay None forever; recreate it here.
+        if self.overlay.is_none() {
+            self.overlay = Some(
+                unsafe { Overlay::new(&self.device, self.render_pass) }
+                    .map_err(WindowError::Scene)?,
+            );
         }
         for &view in &self.views {
             let attachments = [view, self.depth_view];
@@ -912,7 +945,10 @@ impl WindowDevice {
             self.unusable = true;
             return Err(e);
         }
-        if self.needs_resize {
+        // Если окно всё ещё не может дать валидный swapchain (минимизация/
+        // немедленный resize), безопасно пропустить этот кадр, не падая на
+        // swapchain/overlay.
+        if self.needs_resize || self.overlay.is_none() {
             return Ok(FrameStatus::Skipped);
         }
         let result = self.present_inner(color, cameras, overlay, images);

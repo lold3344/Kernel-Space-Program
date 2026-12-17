@@ -419,6 +419,120 @@ impl Scene {
         self.descriptor
     }
 
+    /// Re-upload RGBA pixels into the existing texture (same dimensions).
+    /// Used by the font atlas, which rasterises glyphs after the initial upload.
+    ///
+    /// # Safety
+    /// `queue` must be valid for `device`, and `rgba` must be `width * height * 4` bytes.
+    pub unsafe fn update_texture(
+        &mut self,
+        queue: vk::Queue,
+        family: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let extent = vk::Extent3D { width, height, depth: 1 };
+        let (staging, staging_mem) = self.buffer(rgba, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let result: Result<(), String> = (|| {
+            let pool = self
+                .device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(family)
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            let cmd = self
+                .device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| e.to_string())?[0];
+            self.device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| e.to_string())?;
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let barrier = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(extent);
+            self.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            let barrier = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+            self.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+            let commands = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            self.device
+                .queue_submit(queue, &submit, vk::Fence::null())
+                .map_err(|e| e.to_string())?;
+            self.device.queue_wait_idle(queue).map_err(|e| e.to_string())?;
+            self.device.destroy_command_pool(pool, None);
+            Ok(())
+        })();
+        self.device.destroy_buffer(staging, None);
+        self.allocator
+            .lock()
+            .map_err(|e| e.to_string())?
+            .free(staging_mem.expect("allocated staging buffer"))
+            .map_err(|e| e.to_string())?;
+        result
+    }
+
     pub(crate) fn texture_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 2] {
         [
             vk::DescriptorSetLayoutBinding::default()
