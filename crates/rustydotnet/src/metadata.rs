@@ -482,6 +482,24 @@ impl MetadataFile {
         })
     }
 
+    /// RVA of a `[fieldrva]` static field's initial data (ECMA-335 II.16.3).
+    /// Returns `Some(rva)` for fields that carry one, `None` otherwise.
+    /// Used by `RuntimeHelpers::InitializeArray`.
+    pub fn field_rva(&self, pe: &PeImage, field_rid: u32) -> Option<u32> {
+        let rows = self.rows(TableId::FieldRva);
+        for rid in 1..=rows {
+            let mut c = self.cursor_at(pe, TableId::FieldRva, rid).ok()?;
+            let rva = c.read_u32().ok()?;
+            let fid = self
+                .read_table_idx(pe, &mut c, TableId::Field)
+                .ok()?;
+            if fid == field_rid {
+                return Some(rva);
+            }
+        }
+        None
+    }
+
     pub fn methoddef_row(&self, pe: &PeImage, rid: u32) -> Result<MethodDefRow> {
         let mut c = self.cursor_at(pe, TableId::MethodDef, rid)?;
         let rva = c.read_u32()?;

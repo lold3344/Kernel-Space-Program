@@ -321,18 +321,18 @@ impl Canvas {
                     break enabled.then_some(sort);
                 }
                 // Collect layout only from RectTransform; plain Transform is pass-through.
-                if *is_rect {
-                    if let Ok(layout) = RectTransformLayout::from_yaml(rt) {
-                        chain.push(layout);
-                        order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
-                    }
+                if *is_rect
+                    && let Ok(layout) = RectTransformLayout::from_yaml(rt)
+                {
+                    chain.push(layout);
+                    order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
                 }
                 // Move to parent transform (any type).
                 current_rt = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0);
             };
             let canvas_order = match canvas_order {
                 Some(o) => Some(o),
-                None => default_canvas.map(|sort| {
+                None => default_canvas.inspect(|&sort| {
                     // Orphaned UI: KSP reparents to Canvas at runtime via scripts.
                     // Use element's own RectTransform only (chain so far) and the
                     // canvas sort order. Skip full hierarchy walk.
@@ -347,7 +347,7 @@ impl Canvas {
                     }
                     chain.reverse();
                     order.reverse();
-                    sort
+                    let _ = sort;
                 }),
             };
             let Some(canvas_order) = canvas_order else {

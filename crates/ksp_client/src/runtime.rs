@@ -168,6 +168,29 @@ impl ScriptRuntime {
         }
     }
 
+    /// Dump every traced instruction, head to tail (for cctor diagnosis).
+    pub fn dump_trace_full(&self) {
+        let events = &self.vm.events.events;
+        for e in events {
+            if let rustydotnet::events::Event::Trace {
+                il_offset,
+                op,
+                operand,
+                stack_depth,
+                stack_top,
+                method_rid,
+            } = e
+            {
+                let top = stack_top
+                    .as_deref()
+                    .map(|t| format!(" => {t}"))
+                    .unwrap_or_default();
+                let mname = self.method_name_by_rid(*method_rid);
+                eprintln!("  [{mname}] IL_{il_offset:04X}: {op} {operand} depth={stack_depth}{top}");
+            }
+        }
+    }
+
     /// Print the tail of the trace log, for diagnosing an unexpected error.
     pub fn dump_trace(&self, n: usize) {
         let events = &self.vm.events.events;
@@ -179,9 +202,17 @@ impl ScriptRuntime {
                     op,
                     operand,
                     stack_depth,
+                    stack_top,
+                    method_rid,
                 } = e
                 {
-                    Some(format!("IL_{il_offset:04X}: {op} {operand} depth={stack_depth}"))
+                    let top = stack_top
+                        .as_deref()
+                        .map(|t| format!(" => {t}"))
+                        .unwrap_or_default();
+                    let mname = self.method_name_by_rid(*method_rid);
+                    format!("[{mname}] IL_{il_offset:04X}: {op} {operand} depth={stack_depth}{top}")
+                        .into()
                 } else {
                     None
                 }
@@ -196,6 +227,59 @@ impl ScriptRuntime {
     /// Test-only: turn CIL tracing on mid-run.
     pub fn vm_proxy_set_trace(&mut self, on: bool) {
         self.vm.opts.trace = on;
+    }
+
+    /// Resolve a MethodDef rid to its declared name (for diagnostics).
+    pub fn method_name_by_rid(&self, rid: u32) -> String {
+        self.vm
+            .asm
+            .md
+            .methoddef_row(&self.vm.asm.pe, rid)
+            .map(|r| r.name)
+            .unwrap_or_else(|_| format!("rid {rid}"))
+    }
+
+    /// Diagnostic dump of every instance field: "slot#name = value".
+    pub fn debug_field_dump(&mut self, obj: u32) -> String {
+        let names = self.vm.instance_field_names(obj).unwrap_or_default();
+        let Some(o) = self.vm.heap.get(obj) else {
+            return format!("bad ref {obj}");
+        };
+        let Some(fields) = o.fields() else {
+            return format!("ref {obj} has no fields");
+        };
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let name = names.get(i).map(String::as_str).unwrap_or("?");
+                format!("[{i}] {name} = {v:?}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Resolve a Field rid to "name :: signature-hex" (for diagnostics).
+    pub fn field_info_by_rid(&self, token: u32) -> String {
+        let rid = token & 0x00FF_FFFF;
+        let table = token >> 24;
+        let sig_hex = |v: &[u8]| {
+            v.iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match table {
+            0x04 => match self.vm.asm.md.field_row(&self.vm.asm.pe, rid) {
+                Ok(row) => format!("FieldDef {} :: sig={}", row.name, sig_hex(&row.signature)),
+                Err(e) => format!("FieldDef rid {rid}: {e}"),
+            },
+            0x0A => match self.vm.asm.md.memberref_row(&self.vm.asm.pe, rid) {
+                Ok(mr) => format!("MemberRef {} :: sig={}", mr.name, sig_hex(&mr.signature)),
+                Err(e) => format!("MemberRef rid {rid}: {e}"),
+            },
+            _ => format!("token 0x{token:08X} (table {table:#04x}, rid {rid})"),
+        }
     }
 
     /// Instantiate a behaviour by full type name (constructor NOT run; the
@@ -217,9 +301,25 @@ impl ScriptRuntime {
         let Some(rid) = method else {
             return Ok(false);
         };
-        self.vm
+        // Set DUMP_TMP_ONENABLE=1 to trace one TMP OnEnable invocation for
+        // diagnostics; suppressed in normal runs so the hot path stays quiet.
+        let trace_this = std::env::var_os("DUMP_TMP_ONENABLE").is_some()
+            && type_fullname == "TMPro.TextMeshProUGUI"
+            && message == "OnEnable";
+        if trace_this {
+            self.vm.opts.trace = true;
+            self.vm.events.events.clear();
+        }
+        let result = self.vm
             .invoke(rid, vec![this.clone()])
-            .map_err(|e| format!("invoke {type_fullname}::{message}: {e}"))?;
+            .map_err(|e| format!("invoke {type_fullname}::{message}: {e}"));
+        if trace_this {
+            self.vm.opts.trace = false;
+            if result.is_err() {
+                self.dump_trace(100);
+            }
+        }
+        result?;
         Ok(true)
     }
 

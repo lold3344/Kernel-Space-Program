@@ -15,6 +15,12 @@ pub enum Event {
         op: String,
         operand: String,
         stack_depth: usize,
+        /// Formatted top-of-stack value after executing the instruction,
+        /// when cheap to compute. `None` for empty stacks.
+        stack_top: Option<String>,
+        /// MethodDef rid of the frame that executed this instruction —
+        /// lets the CLI print the method name without a second lookup.
+        method_rid: u32,
     },
     /// A managed exception propagated out of the entry point.
     Exception {

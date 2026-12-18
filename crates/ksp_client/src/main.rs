@@ -455,6 +455,12 @@ fn bind_scene_scripts(
     if let Err(e) = rt.run_awake(&report.behaviours) {
         let _ = proxy.send_event(LoadEvent::Progress(format!("scripts Awake: {e}")));
     }
+    // Phase two: Start runs after all Awake/OnEnable complete (Unity order).
+    // This is where TextProButton3D picks its text, MainMenuEnvLogic selects
+    // the zone, and UIMasterController re-binds UI to the canvas.
+    if let Err(e) = rt.run_start(&report.behaviours) {
+        let _ = proxy.send_event(LoadEvent::Progress(format!("scripts Start: {e}")));
+    }
     let effects = rt.take_effects();
     let _ = proxy.send_event(LoadEvent::Progress(format!(
         "scripts: Awake produced {} log lines, {} text sets, {} progress sets",
@@ -1176,6 +1182,7 @@ mod tests {
         let asm = Assembly::load_bytes(data, &name).unwrap();
         let td = asm.find_typedef_by_fullname("LoadingScreen").unwrap();
         let target = std::env::var("DUMP_METHOD").unwrap_or_else(|_| "Awake".into());
+        let _ = &target; // also used by dump_tmp_onenable below
         let awake = asm.find_method(td, &target).unwrap().unwrap();
         let row = asm.md.methoddef_row(&asm.pe, awake).unwrap();
         let body = MethodBody::decode(&asm.pe, row.rva).unwrap();
@@ -1324,6 +1331,87 @@ mod tests {
             !rt.field_is_null(&this, "userScreensPath").unwrap().unwrap(),
             "Awake should have populated userScreensPath"
         );
+    }
+
+    /// Diagnostic: trace TMPro.TextMeshProUGUI.OnEnable with tracing on.
+    /// Run with `cargo test -p ksp_client dump_tmp_onenable -- --nocapture`.
+    #[test]
+    fn dump_tmp_onenable() {
+        use super::runtime::ScriptRuntime;
+
+        let managed = match crate::ksp_install::managed_assembly() {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let app_root = crate::ksp_install::app_root();
+        let mut rt = match ScriptRuntime::load(&managed, app_root) {
+            Ok(rt) => rt,
+            Err(e) => panic!("runtime load failed: {e}"),
+        };
+        let this = rt
+            .instantiate("TMPro.TextMeshProUGUI")
+            .unwrap()
+            .expect("TMPro.TextMeshProUGUI not in assembly");
+
+        rt.vm_proxy_set_trace(true);
+        let r = rt.invoke_message("TMPro.TextMeshProUGUI", &this, "OnEnable");
+        match r {
+            Ok(_) => println!("TMP OnEnable completed"),
+            Err(e) => {
+                eprintln!("TMP OnEnable failed: {e}");
+                rt.dump_trace_full();
+            }
+        }
+    }
+
+    /// Diagnostic: trace TMPro.TextMeshProUGUI.Awake and dump the last CIL
+    /// instructions on failure, to pinpoint the `Ref + R4` struct-abyss.
+    /// Run with `cargo test -p ksp_client dump_tmp_awake -- --nocapture`.
+    #[test]
+    fn dump_tmp_awake() {
+        use super::runtime::ScriptRuntime;
+
+        let managed = match crate::ksp_install::managed_assembly() {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let app_root = crate::ksp_install::app_root();
+        let mut rt = match ScriptRuntime::load(&managed, app_root) {
+            Ok(rt) => rt,
+            Err(e) => panic!("runtime load failed: {e}"),
+        };
+        let this = rt
+            .instantiate("TMPro.TextMeshProUGUI")
+            .unwrap()
+            .expect("TMPro.TextMeshProUGUI not in assembly");
+
+        rt.vm_proxy_set_trace(true);
+        // Seed the serialized font size as Unity does (m_fontSize: 36).
+        let _ = rt.set_field(&this, "m_fontSize", rustydotnet::values::Value::R4(36.0));
+        // Resolve the failing getters so the trace names them instead of rids.
+        for rid in [100690917u32, 100690922, 100690923] {
+            println!("method 0x{rid:08X} = {}", rt.method_name_by_rid(rid & 0x00FF_FFFF));
+        }
+        for rid in [67130926u32, 67130931, 67130936, 67130937, 67131143, 67131145, 67131189] {
+            println!("field  0x{rid:08X} = {}", rt.field_info_by_rid(rid & 0x00FF_FFFF));
+        }
+        // Read back what slots the object currently holds, to catch a
+        // slot-mismatch between Stfld/Ldfld on m_fontSize.
+        if let rustydotnet::values::Value::Ref(obj) = this {
+            let before = rt.debug_field_dump(obj);
+            eprintln!("fields BEFORE Awake: {before}");
+        }
+        let r = rt.invoke_message("TMPro.TextMeshProUGUI", &this, "Awake");
+        match r {
+            Ok(_) => println!("TMP Awake completed"),
+            Err(e) => {
+                eprintln!("TMP Awake failed: {e}");
+                if let rustydotnet::values::Value::Ref(obj) = this {
+                    eprintln!("fields AFTER Awake: {}", rt.debug_field_dump(obj));
+                }
+                rt.dump_trace_full();
+            }
+        }
     }
 }
 
