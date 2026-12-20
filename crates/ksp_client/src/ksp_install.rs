@@ -22,6 +22,9 @@ pub fn assets_root() -> PathBuf {
 /// back to the Steam install. Returns an error only when neither exists.
 pub fn managed_assembly() -> Result<PathBuf, String> {
     let candidates = [
+        // AssetRipper "Unity project" export layout (current export).
+        Path::new(EXPORT_ROOT)
+            .join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
         Path::new(EXPORT_ROOT)
             .join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
         Path::new(EXPORT_ROOT)
@@ -42,13 +45,14 @@ pub fn managed_assembly() -> Result<PathBuf, String> {
 /// The app root reported to `KSPUtil.ApplicationRootPath`, matching whichever
 /// install the assembly came from.
 pub fn app_root() -> String {
-    if Path::new(EXPORT_ROOT)
-        .join("KSP_x64_Data/Managed/Assembly-CSharp.dll")
-        .is_file()
-        || Path::new(EXPORT_ROOT)
-            .join("Managed/Assembly-CSharp.dll")
-            .is_file()
-    {
+    let export_has_assembly = [
+        "AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll",
+        "KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        "Managed/Assembly-CSharp.dll",
+    ]
+    .iter()
+    .any(|rel| Path::new(EXPORT_ROOT).join(rel).is_file());
+    if export_has_assembly {
         EXPORT_ROOT.to_string()
     } else {
         STEAM_ROOT.to_string()

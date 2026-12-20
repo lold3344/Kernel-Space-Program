@@ -391,7 +391,9 @@ impl UnityHost {
             }
 
             // --- UI: TMP text -----------------------------------------------
-            ("TMPro.TMP_Text", "set_text") | ("TMPro.TextMeshProUGUI", "set_text") => {
+            ("TMPro.TMP_Text", "set_text")
+            | ("TMPro.TextMeshProUGUI", "set_text")
+            | ("TMPro.TextMeshPro", "set_text") => {
                 let target = args.first().and_then(obj_id).unwrap_or(0);
                 let text = args
                     .get(1)
@@ -431,7 +433,37 @@ impl UnityHost {
                     .first()
                     .and_then(|v| vm.read_string(v))
                     .unwrap_or_default();
+                eprintln!("unity_host: Localizer.Format('{tag}')");
                 Return(vm.new_string(tag))
+            }
+
+            // --- Unity math (minimal stubs to unblock scripts) -------------
+            ("UnityEngine.Quaternion", "Euler") => {
+                // Return identity quaternion; scripts only use it for setup.
+                match vm.new_instance("UnityEngine.Quaternion") {
+                    Ok(Some(v)) => Return(v),
+                    _ => Return(Value::Null),
+                }
+            }
+            ("UnityEngine.Vector3", "get_zero") => {
+                match vm.new_instance("UnityEngine.Vector3") {
+                    Ok(Some(v)) => Return(v),
+                    _ => Return(Value::Null),
+                }
+            }
+            ("UnityEngine.Random", "Range") => {
+                // Return midpoint of range; deterministic for menu setup.
+                let min = args.first().and_then(|v| match v {
+                    Value::I4(i) => Some(*i as f32),
+                    Value::R4(f) => Some(*f),
+                    _ => None,
+                }).unwrap_or(0.0);
+                let max = args.get(1).and_then(|v| match v {
+                    Value::I4(i) => Some(*i as f32),
+                    Value::R4(f) => Some(*f),
+                    _ => None,
+                }).unwrap_or(1.0);
+                Return(Value::R4((min + max) * 0.5))
             }
 
             _ => {

@@ -1,9 +1,12 @@
 mod camera;
 mod canvas;
 mod ksp_install;
+mod loading;
+mod menu;
 mod prepare;
 mod runtime;
 mod scene_bind;
+mod tmp;
 mod unity_host;
 
 use std::{path::Path, sync::Arc, time::Instant};
@@ -30,6 +33,51 @@ const ROTATO_GUID: &str = "467fc36737e08a564fe92596e3cda79b";
 const MAIN_MENU_ENV_GUID: &str = "d981c5578599edd6e4c118844d28a503";
 const FIXED_STEP: f64 = 0.02;
 const WINDOW_TITLE: &str = "Kernel Space Program";
+
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("KernelSpaceProgram.ico");
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 22 || &bytes[0..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let entry_width = if bytes[6] == 0 { 256 } else { u32::from(bytes[6]) };
+    let entry_height = if bytes[7] == 0 { 256 } else { u32::from(bytes[7]) };
+    let bit_count = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let image_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
+    let image_offset = u32::from_le_bytes(bytes[18..22].try_into().ok()?) as usize;
+    if bit_count != 32 || image_offset.checked_add(image_size)? > bytes.len() {
+        return None;
+    }
+    let dib = &bytes[image_offset..image_offset + image_size];
+    if dib.len() < 40 {
+        return None;
+    }
+    let dib_width = i32::from_le_bytes(dib[4..8].try_into().ok()?) as usize;
+    let dib_height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs() as usize / 2;
+    let source_width = (entry_width as usize).min(dib_width);
+    let source_height = (entry_height as usize).min(dib_height);
+    let canvas = source_width.max(source_height);
+    let pixel_offset = 40usize;
+    let stride = dib_width.checked_mul(4)?;
+    let mut rgba = vec![0; canvas.checked_mul(canvas)?.checked_mul(4)?];
+    let x_offset = (canvas - source_width) / 2;
+    let y_offset = (canvas - source_height) / 2;
+    for y in 0..source_height {
+        let source_y = source_height - 1 - y;
+        let source = pixel_offset.checked_add(source_y.checked_mul(stride)?)?;
+        let source_end = source.checked_add(source_width.checked_mul(4)?)?;
+        let row = dib.get(source..source_end)?;
+        for x in 0..source_width {
+            let src = x * 4;
+            let dst = ((y + y_offset) * canvas + x + x_offset) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&[row[src + 2], row[src + 1], row[src], row[src + 3]]);
+        }
+    }
+    winit::window::Icon::from_rgba(rgba, canvas as u32, canvas as u32).ok()
+}
 
 struct Animation {
     graph: SceneGraph,
@@ -158,7 +206,10 @@ impl Animation {
     }
 }
 
+#[allow(dead_code)]
 struct LoadedScene {
+    loading: Option<loading::Loading>,
+    menu: Option<menu::Menu>,
     animation: Option<Box<Animation>>,
     meshes: SceneMeshes,
     cameras: Vec<Camera>,
@@ -184,6 +235,7 @@ struct ScriptScene {
 
 enum LoadEvent {
     Progress(String),
+    Fraction(String, f32),
     Ready(Phase, Box<LoadedScene>),
     Failed(String),
 }
@@ -313,10 +365,10 @@ fn select_menu_environment(scene: &Scene, graph: &mut SceneGraph) -> Vec<String>
                 doc.file_id
             ));
         }
-        diagnostics.push(format!("MainMenuEnvLogic {}: camera stage, movement and UI fading are unsupported; serialized camera state retained", doc.file_id));
+        diagnostics.push(format!("MainMenuEnvLogic {}: camera movement and UI fading are unsupported", doc.file_id));
         if data["camPivots"].is_badvalue() || data["landscapeCamera"].is_badvalue() {
             diagnostics.push(format!(
-                "MainMenuEnvLogic {}: camPivots or landscapeCamera not serialized",
+                "MainMenuEnvLogic {}: camPivots or landscapeCamera not serialized; camera activation retained",
                 doc.file_id
             ));
         }
@@ -347,14 +399,36 @@ impl LoadedScene {
             "{name}: loaded {} documents",
             scene.documents().len()
         )));
+        let recovered = if name == "kspMainMenu.unity" {
+            ksp_assets::recovered_menu_data()
+                .map(|path| tmp::read(&path).map(|root| (path, root)))
+                .transpose()
+                .map_err(|error| format!("MainMenu recovery: {error}"))?
+        } else {
+            None
+        };
+        let mut menu = None;
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
-            SceneAssets::collect(&scene, index, |scene, graph| {
+            SceneAssets::try_collect(&scene, index, |scene, graph| {
+                if let Some((_, root)) = &recovered {
+                    menu = Some(menu::Menu::read(root, scene, graph)?);
+                } else {
                 for diagnostic in select_menu_environment(scene, graph) {
                     let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
                 }
+                }
+                Ok(())
             })
         })?;
-        let canvas = canvas::Canvas::collect(&assets, index);
+        let mut canvas = canvas::Canvas::collect(&assets, index);
+        let loading = if name == "ksploading.unity" {
+            let path = ksp_assets::recovered_loading_data()
+                .ok_or("Loading recovery data missing; set KSP_LOADING_DATA")?;
+            Some(loading::Loading::collect(&path, &assets, &mut canvas)
+                .map_err(|error| format!("Loading recovery: {error}"))?)
+        } else {
+            None
+        };
         for diagnostic in &canvas.diagnostics {
             let _ = proxy.send_event(LoadEvent::Progress(diagnostic.clone()));
         }
@@ -362,7 +436,7 @@ impl LoadedScene {
             documents: scene,
             graph,
             cameras,
-            meshes,
+            mut meshes,
             ..
         } = assets;
         for camera in &cameras {
@@ -387,29 +461,60 @@ impl LoadedScene {
                 failure.game_object_id, failure.message
             )));
         }
-        let draws = load_stage(proxy, &format!("{name} draw preparation"), || {
+        let mut draws = load_stage(proxy, &format!("{name} draw preparation"), || {
             Ok::<_, std::convert::Infallible>(prepare::prepare(&meshes))
         })?;
-        // Stage 4: bind the scene's MonoBehaviours to the real interpreter and
-        // run the load-order messages (Awake → OnEnable). Only scenes that opt
-        // in (the loading screen today) pay for the assembly load; failures
-        // surface as progress diagnostics, never as fabricated behaviour.
-        // Runs before `Animation::new` because that consumes `graph`.
-        let scripts = if name == "ksploading.unity" {
-            match load_stage(proxy, &format!("{name} script binding"), || {
-                bind_scene_scripts(&scene, &graph, index, proxy)
-            }) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    let _ = proxy.send_event(LoadEvent::Progress(format!(
-                        "{name} scripts: {e}"
-                    )));
-                    None
+        if name == "kspMainMenu.unity" {
+            if let Some((path, root)) = &recovered {
+                let recovered = tmp::load(path, root, &scene, &graph, tmp::SdfOptions::default())
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                for diagnostic in recovered.diagnostics {
+                    let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
+                }
+                let texture_offset = meshes.textures.len();
+                meshes.textures.extend(recovered.textures);
+                draws.extend(recovered.draws.into_iter().map(|mut draw| {
+                    draw.texture_index += texture_offset;
+                    draw
+                }));
+            } else {
+                let _ = proxy.send_event(LoadEvent::Progress(
+                    "Main menu TMP unavailable: recovered menu data was not found".into(),
+                ));
+            }
+        }
+        // Bind real scene scripts before Animation consumes the graph. Failures
+        // surface as progress diagnostics rather than fabricated behaviour.
+        let scripts = match load_stage(proxy, &format!("{name} script binding"), || {
+            bind_scene_scripts(&scene, &graph, index, proxy)
+        }) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _ = proxy.send_event(LoadEvent::Progress(format!(
+                    "{name} scripts: {e}"
+                )));
+                None
+            }
+        };
+        // Merge script-set TMP/text into the canvas so actual text overlays
+        // appear on top of the render. Match by component file_id — the
+        // MonoBehaviour document id maps to our element id.
+        if let Some(ref scripts) = scripts {
+            for &(target, ref text) in &scripts.effects.text_sets {
+                if let Some(element) = canvas
+                    .elements
+                    .iter_mut()
+                    .find(|e| e.id == target)
+                {
+                    // Keep the existing font/size if it was already text.
+                    let (size, font) = match &element.graphic {
+                        canvas::Graphic::Text(_, s, f) => (*s, *f),
+                        _ => (14.0, 0),
+                    };
+                    element.graphic = canvas::Graphic::Text(text.clone(), size, font);
                 }
             }
-        } else {
-            None
-        };
+        }
         let animation = if scene.documents().iter().any(|doc| {
             doc.class_id == 114
                 && doc.data["MonoBehaviour"]["m_Script"]["guid"].as_str() == Some(ROTATO_GUID)
@@ -418,7 +523,12 @@ impl LoadedScene {
         } else {
             None
         };
+        if let Some(menu) = &menu {
+            let _ = proxy.send_event(LoadEvent::Progress(menu.description()));
+        }
         Ok(Self {
+            loading,
+            menu,
             animation,
             meshes,
             cameras,
@@ -496,6 +606,8 @@ struct App {
     renderer: Option<WindowDevice>,
     window: Option<Arc<Window>>,
     scene: Option<LoadedScene>,
+    loading_fraction: f32,
+    loading_title: String,
     phase: Phase,
     scene_presented: bool,
     pending: std::collections::VecDeque<(Phase, LoadedScene)>,
@@ -538,26 +650,11 @@ fn build_ui(
     if w <= 0. || h <= 0. {
         return;
     }
-    if !scene.canvas.elements.is_empty() && images.is_empty() {
-        eprintln!(
-            "build_ui: {} elements, {} canvas textures, {} fonts, {} font textures",
-            scene.canvas.elements.len(),
-            textures.canvas.len(),
-            scene.canvas.fonts.len(),
-            textures.fonts.len()
-        );
-        for (i, el) in scene.canvas.elements.iter().take(5).enumerate() {
-            let kind = match &el.graphic {
-                Graphic::Image(t) => format!("Image({t})"),
-                Graphic::Text(t, _, f) => format!("Text({:?}, font {f})", &t[..t.len().min(20)]),
-                Graphic::Button { .. } => "Button".into(),
-            };
-            let r = el.rect(w, h);
-            eprintln!("  element {i}: {} at ({},{}) {}x{}", kind, r.x, r.y, r.width, r.height);
-        }
-    }
     for (index, element) in scene.canvas.elements.iter().enumerate() {
-        let bounds = element.rect(w, h);
+        let bounds = scene.loading.as_ref().map_or_else(
+            || element.rect(w, h),
+            |loading| loading.rect(element, w, h),
+        );
         match &element.graphic {
             Graphic::Image(i) => {
                 if let Some(&texture) = textures.canvas.get(*i) {
@@ -568,7 +665,22 @@ fn build_ui(
                     });
                 }
             }
+            Graphic::LoadingScreen => {
+                if let Some(loading) = &scene.loading {
+                    let (texture_index, screen_alpha) = loading.screen();
+                    if let Some(&texture) = textures.canvas.get(texture_index) {
+                        let mut rect = bounds;
+                        rect.color[3] *= screen_alpha;
+                        images.push(OverlayImage { texture, rect, uv: [0., 0., 1., 1.] });
+                    }
+                }
+            }
             Graphic::Text(text, size, i) => {
+                let loading_text = scene
+                    .loading
+                    .as_ref()
+                    .and_then(|loading| loading.text(element.id));
+                let text = loading_text.as_deref().unwrap_or(text);
                 if let (Some(font), Some(&texture)) =
                     (scene.canvas.fonts.get(*i), textures.fonts.get(*i))
                 {
@@ -601,6 +713,25 @@ fn build_ui(
             Graphic::Button { .. } => hits.push((bounds, index)),
         }
     }
+    // One-shot diagnostic: how many images did we actually push?
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !scene.canvas.elements.is_empty() {
+            eprintln!("build_ui: {} elements -> {} images, {} hits", scene.canvas.elements.len(), images.len(), hits.len());
+            // Debug layout: print parent_chain of first 3 elements.
+            for (i, el) in scene.canvas.elements.iter().take(3).enumerate() {
+                eprintln!("  element {i} (id {}): {} parents", el.id, el.parent_chain.len());
+                for (j, layout) in el.parent_chain.iter().enumerate() {
+                    eprintln!("    [{j}] anchor=({},{})→({},{}) pos=({},{}) size=({},{}) pivot=({},{})",
+                        layout.anchor_min[0], layout.anchor_min[1],
+                        layout.anchor_max[0], layout.anchor_max[1],
+                        layout.anchored_position[0], layout.anchored_position[1],
+                        layout.size_delta[0], layout.size_delta[1],
+                        layout.pivot[0], layout.pivot[1]);
+                }
+            }
+        }
+    });
 }
 
 #[derive(Default)]
@@ -643,8 +774,11 @@ impl ApplicationHandler<LoadEvent> for App {
         if self.window.is_some() {
             return;
         }
+        let attributes = Window::default_attributes()
+            .with_title(WINDOW_TITLE)
+            .with_window_icon(load_window_icon());
         let window =
-            match event_loop.create_window(Window::default_attributes().with_title(WINDOW_TITLE)) {
+            match event_loop.create_window(attributes) {
                 Ok(window) => Arc::new(window),
                 Err(error) => {
                     self.fail(event_loop, format!("Window creation failed: {error}"));
@@ -664,6 +798,26 @@ impl ApplicationHandler<LoadEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LoadEvent) {
         match event {
             LoadEvent::Progress(message) => eprintln!("{message}"),
+            LoadEvent::Fraction(title, fraction) => {
+                self.loading_fraction = fraction;
+                self.loading_title.clone_from(&title);
+                if let Some(scene) = &mut self.scene
+                    && let Some(loading) = &mut scene.loading
+                {
+                    loading.update_progress(title, fraction);
+                    if let Some(renderer) = &mut self.renderer {
+                        let extent = renderer.extent();
+                        let mut images = std::mem::take(&mut self.images);
+                        let mut hits = std::mem::take(&mut self.hits);
+                        build_ui(renderer, scene, [extent.width as f32, extent.height as f32], &self.ui_textures, &mut images, &mut hits);
+                        self.images = images;
+                        self.hits = hits;
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
             LoadEvent::Ready(phase, scene) => self.pending.push_back((phase, *scene)),
             LoadEvent::Failed(error) => {
                 self.fail(event_loop, format!("Loading failed: {error}"));
@@ -728,6 +882,12 @@ impl ApplicationHandler<LoadEvent> for App {
                 if let (Some(renderer), Some(scene), Some(window)) =
                     (&mut self.renderer, &mut self.scene, &self.window)
                 {
+                    if let Some(menu) = &mut scene.menu {
+                        let now = Instant::now();
+                        let elapsed = scene.animation.as_ref().and_then(|a| a.last)
+                            .map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f64());
+                        menu.advance(elapsed, &mut scene.cameras);
+                    }
                     if let Some(animation) = &mut scene.animation {
                         let now = Instant::now();
                         let elapsed = animation
@@ -815,6 +975,9 @@ impl ApplicationHandler<LoadEvent> for App {
                                     self.transparent[count].push(Draw {
                                         scene: object.handle,
                                         mvp,
+                                        // TMP world labels are generated at their serialized
+                                        // positions. Keep them visible until the camera-stage
+                                        // transition is wired to the exact Unity fade timing.
                                     });
                                 }
                             }
@@ -937,9 +1100,17 @@ impl ApplicationHandler<LoadEvent> for App {
                     });
                 *index += 1;
             } else if self.scene.is_none() || self.scene_presented {
-                let (phase, scene, _) = self.upload.take().unwrap();
+                let (phase, mut scene, _) = self.upload.take().unwrap();
                 match UiTextures::upload(renderer, &scene) {
-                    Ok(textures) => self.ui_textures = textures,
+                    Ok(textures) => {
+                        eprintln!(
+                            "UI upload: {} canvas textures, {} font textures, {} elements",
+                            textures.canvas.len(),
+                            textures.fonts.len(),
+                            scene.canvas.elements.len()
+                        );
+                        self.ui_textures = textures;
+                    }
                     Err(error) => {
                         self.fail(event_loop, format!("UI upload failed: {error}"));
                         return;
@@ -950,7 +1121,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 let mut buttons = 0;
                 for element in &scene.canvas.elements {
                     match &element.graphic {
-                        canvas::Graphic::Image(_) => images += 1,
+                        canvas::Graphic::Image(_) | canvas::Graphic::LoadingScreen => images += 1,
                         canvas::Graphic::Text(text, ..) => images += text.chars().count(),
                         canvas::Graphic::Button { .. } => buttons += 1,
                     }
@@ -967,6 +1138,9 @@ impl ApplicationHandler<LoadEvent> for App {
                     .collect();
                 self.order = Vec::with_capacity(self.objects.len());
                 self.phase = phase;
+                if let Some(loading) = &mut scene.loading {
+                    loading.update_progress(self.loading_title.clone(), self.loading_fraction);
+                }
                 self.scene_presented = false;
                 self.scene = Some(scene);
             }
@@ -976,7 +1150,6 @@ impl ApplicationHandler<LoadEvent> for App {
         }
     }
 }
-
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // `fn main` is the binary entry point; tests follow it in file order.
 mod tests {
@@ -1104,6 +1277,23 @@ mod tests {
             .find(|n| n.game_object_id == 171)
             .unwrap();
         assert!(root.active_in_hierarchy);
+        let cameras = graph.cameras(&scene).unwrap();
+        let active = cameras
+            .iter()
+            .filter(|camera| camera.enabled && camera.active_in_hierarchy)
+            .map(|camera| camera.component_id)
+            .collect::<Vec<_>>();
+        assert!(active.contains(&1786));
+        assert!(!active.contains(&1785), "stage 2 camera must remain inactive");
+        assert_eq!(
+            cameras
+                .iter()
+                .filter(|camera| camera.enabled && camera.active_in_hierarchy)
+                .filter(|camera| camera.culling_mask & (1 << 15) != 0)
+                .count(),
+            1,
+            "only one camera may draw the selected Kerbin"
+        );
         let script = scene.document(2349).unwrap();
         assert!(script.data["MonoBehaviour"]["camPivots"].is_badvalue());
         assert!(script.data["MonoBehaviour"]["landscapeCamera"].is_badvalue());
@@ -1246,7 +1436,6 @@ mod tests {
     #[test]
     fn loading_screen_awake_runs_through_interpreter() {
         use super::runtime::ScriptRuntime;
-        use std::path::PathBuf;
 
         let managed = match crate::ksp_install::managed_assembly() {
             Ok(path) => path,
@@ -1431,6 +1620,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let index = load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?;
                 let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
                 let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
+                let _ = proxy.send_event(LoadEvent::Fraction("Loading".into(), 0.0));
                 let _ = proxy.send_event(LoadEvent::Progress(
                     "Discovering PNG files for launcher cache".into(),
                 ));
@@ -1438,6 +1628,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .join("kernel-space-program-cache")
                     .join("textures");
                 let report = ksp_launcher::cache_pngs(root, &cache, |progress| {
+                    let _ = proxy.send_event(LoadEvent::Fraction(
+                        format!("Loading textures ({}/{})", progress.completed, progress.total),
+                        if progress.total == 0 {
+                            1.0
+                        } else {
+                            progress.completed as f32 / progress.total as f32
+                        },
+                    ));
                     let _ = proxy.send_event(LoadEvent::Progress(format!(
                         "PNG cache {}/{}: {} ({})",
                         progress.completed,

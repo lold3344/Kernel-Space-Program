@@ -56,7 +56,8 @@ struct Output { @builtin(position) position: vec4f, @location(0) color: vec4f, @
     var corners = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
     var out: Output;
     let p = params.rect.xy + corners[i] * params.rect.zw;
-    out.position = vec4f(p.x, -p.y, 0.0, 1.0);
+    // Naga's Y adjustment cancels the renderer's negative-height viewport.
+    out.position = vec4f(p.x, p.y, 0.0, 1.0);
     out.color = params.color;
     out.uv = mix(params.uv.xy, params.uv.zw, corners[i]);
     return out;
@@ -277,6 +278,7 @@ mod tests {
         for (stage, entry) in [
             (naga::ShaderStage::Vertex, "vs_main"),
             (naga::ShaderStage::Fragment, "fs_main"),
+            (naga::ShaderStage::Fragment, "fs_image"),
         ] {
             assert_eq!(
                 crate::compile_wgsl(SHADER, stage, entry).unwrap()[0],
@@ -284,6 +286,46 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn shader_and_negative_viewport_preserve_top_left_pixel_coordinates() {
+        let module = naga::front::wgsl::parse_str(SHADER).unwrap();
+        let vertex = &module.entry_points.iter().find(|entry| entry.name == "vs_main").unwrap().function;
+        let position = vertex.body.iter().find_map(|statement| {
+            let naga::Statement::Store { pointer, value } = *statement else { return None };
+            let naga::Expression::AccessIndex { base, index: 0 } = vertex.expressions[pointer] else {
+                return None;
+            };
+            matches!(vertex.expressions[base], naga::Expression::LocalVariable(_)).then_some(value)
+        }).expect("vertex shader writes out.position");
+        let naga::Expression::Compose { ref components, .. } = vertex.expressions[position] else {
+            panic!("position must be a vec4");
+        };
+        fn coordinate(function: &naga::Function, expression: naga::Handle<naga::Expression>, p: [f32; 2]) -> f32 {
+            match function.expressions[expression] {
+                naga::Expression::AccessIndex { index, .. } => p[index as usize],
+                naga::Expression::Unary { op: naga::UnaryOperator::Negate, expr } => -coordinate(function, expr, p),
+                ref other => panic!("unexpected coordinate expression: {other:?}"),
+            }
+        }
+        let options = naga::back::spv::Options::default();
+        assert!(options.flags.contains(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE));
+        let extent = vk::Extent2D { width: 200, height: 100 };
+        let rect = OverlayRect { x: 17.0, y: 11.0, width: 83.0, height: 37.0, color: [1.0; 4] };
+        let constants = rect.constants(extent).unwrap();
+        for corner in [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+            let p = [constants[0] + corner[0] * constants[2], constants[1] + corner[1] * constants[3]];
+            let shader_x = coordinate(vertex, components[0], p);
+            let shader_y = coordinate(vertex, components[1], p);
+            let spirv_y = -shader_y;
+            let screen = [(shader_x + 1.0) * extent.width as f32 * 0.5,
+                extent.height as f32 - (spirv_y + 1.0) * extent.height as f32 * 0.5];
+            let expected = [rect.x + corner[0] * rect.width, rect.y + corner[1] * rect.height];
+            for axis in 0..2 {
+                assert!((screen[axis] - expected[axis]).abs() < 0.0001, "{screen:?} != {expected:?}");
+            }
+        }
+    }
+
     #[test]
     fn pixel_coordinates_and_invalid_rectangles() {
         let extent = vk::Extent2D {

@@ -544,9 +544,9 @@ impl WindowDevice {
     /// the same format reuses it and skips rebuilding pipelines/scenes.
     fn destroy_swapchain(&mut self) {
         drop(self.overlay.take());
-        for scene in &mut self.scenes {
-            drop(scene.gpu.take());
-        }
+        // Scene buffers and textures are independent of the swapchain. Keep them
+        // alive across a resize so existing SceneHandle values remain valid. If
+        // the surface format changes, recreate() rebuilds their pipelines below.
         unsafe {
             for framebuffer in self.framebuffers.drain(..) {
                 self.device.destroy_framebuffer(framebuffer, None);
@@ -1156,6 +1156,7 @@ impl Drop for WindowDevice {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.destroy_swapchain();
+            self.scenes.clear();
             for slot in &mut self.frame_sync {
                 if slot.fence != vk::Fence::null() {
                     self.device.destroy_fence(slot.fence, None);

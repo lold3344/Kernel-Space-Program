@@ -24,6 +24,34 @@ pub fn install_root() -> Option<std::path::PathBuf> {
     std::path::Path::new(&root).is_dir().then_some(root)
 }
 
+/// Locate recovered runtime data shipped outside the repository by the local
+/// KSP extraction workflow. The exporter output remains in the approved temp
+/// directory and is never copied into source control.
+pub fn recovered_menu_data() -> Option<std::path::PathBuf> {
+    std::env::var_os("KSP_MENU_DATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let path = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)?
+                .join("Temp/opencode/ksp_menu_reusable_proof/ksp_mainmenu_recovered.json");
+            path.is_file().then_some(path)
+        })
+}
+
+/// Locate recovered loading UI data outside source control.
+pub fn recovered_loading_data() -> Option<std::path::PathBuf> {
+    std::env::var_os("KSP_LOADING_DATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let path = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)?
+                .join("Temp/opencode/ksp_loading_recovery/ksp_loading_recovered.json");
+            path.is_file().then_some(path)
+        })
+}
+
 pub struct SceneAssets {
     pub documents: unity::Scene,
     pub graph: scene_graph::SceneGraph,
@@ -38,6 +66,17 @@ impl SceneAssets {
         index: &guid::GuidIndex,
         configure: impl FnOnce(&unity::Scene, &mut scene_graph::SceneGraph),
     ) -> Result<Self, String> {
+        Self::try_collect(source, index, |scene, graph| {
+            configure(scene, graph);
+            Ok(())
+        })
+    }
+
+    pub fn try_collect(
+        source: &unity::Scene,
+        index: &guid::GuidIndex,
+        configure: impl FnOnce(&unity::Scene, &mut scene_graph::SceneGraph) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let documents = prefab::expand(source, |guid| {
             let path = index
                 .resolve(guid)
@@ -45,7 +84,7 @@ impl SceneAssets {
             std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
         })?;
         let mut graph = scene_graph::SceneGraph::from_scene(&documents)?;
-        configure(&documents, &mut graph);
+        configure(&documents, &mut graph)?;
         let cameras = graph.cameras(&documents)?;
         let meshes = scene_meshes::SceneMeshes::load_active(&graph, index);
         let ui = ui::UiComponents::from_scene(&documents);

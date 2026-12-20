@@ -25,7 +25,7 @@ pub fn prepare(scene: &SceneMeshes) -> Vec<PreparedDraw> {
     // the same allocation.
     let mut vertex_cache: std::collections::HashMap<(usize, [u64; 4]), std::sync::Arc<Vec<Vertex>>> =
         std::collections::HashMap::new();
-    let mut index_cache: std::collections::HashMap<usize, std::sync::Arc<Vec<u32>>> =
+    let mut index_cache: std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u32>>> =
         std::collections::HashMap::new();
     for instance in &scene.instances {
         if !instance.active || !instance.renderer_enabled {
@@ -81,8 +81,17 @@ pub fn prepare(scene: &SceneMeshes) -> Vec<PreparedDraw> {
                 })
                 .clone();
             let indices = index_cache
-                .entry(instance.mesh_index)
-                .or_insert_with(|| std::sync::Arc::new(mesh.indices.clone()))
+                .entry((instance.mesh_index, submesh_index))
+                .or_insert_with(|| {
+                    let submesh = &mesh.submeshes[submesh_index];
+                    std::sync::Arc::new(
+                        mesh.indices
+                            [submesh.first_index..submesh.first_index + submesh.index_count]
+                            .iter()
+                            .map(|&index| index + submesh.base_vertex)
+                            .collect(),
+                    )
+                })
                 .clone();
             draws.push(PreparedDraw {
                 game_object_id: instance.game_object_id,
@@ -98,4 +107,113 @@ pub fn prepare(scene: &SceneMeshes) -> Vec<PreparedDraw> {
         }
     }
     draws
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksp_assets::{
+        material::{AssetReference, Material},
+        mesh::{Mesh, SubMesh},
+        scene_meshes::{MeshInstance, SceneMaterial},
+        texture::Texture,
+    };
+    use std::sync::Arc;
+
+    fn two_submesh_scene() -> SceneMeshes {
+        SceneMeshes {
+            meshes: vec![Mesh {
+                name: "two submeshes".into(),
+                positions: vec![[0.0; 3]; 6],
+                normals: None,
+                tangents: None,
+                uv0: None,
+                indices: vec![5, 2, 0, 1, 2, 1, 0, 0, 1, 2, 5],
+                submeshes: vec![
+                    SubMesh {
+                        first_index: 1,
+                        index_count: 3,
+                        base_vertex: 0,
+                    },
+                    SubMesh {
+                        first_index: 4,
+                        index_count: 6,
+                        base_vertex: 3,
+                    },
+                ],
+            }],
+            instances: (0..2)
+                .map(|i| MeshInstance {
+                    game_object_id: i as i64,
+                    transform_id: i as i64,
+                    world_matrix: std::array::from_fn(|row| {
+                        std::array::from_fn(|col| if row == col { 1.0 } else { 0.0 })
+                    }),
+                    active: true,
+                    mesh_index: 0,
+                    layer: 0,
+                    renderer_id: i as i64,
+                    renderer_enabled: true,
+                    submesh_materials: vec![Some(i), Some(1 - i)],
+                })
+                .collect(),
+            materials: (0..2)
+                .map(|i| SceneMaterial {
+                    material: Material {
+                        file_id: i as i64,
+                        name: format!("material {i}"),
+                        shader: AssetReference {
+                            file_id: 0,
+                            guid: None,
+                            asset_type: None,
+                        },
+                        textures: Default::default(),
+                        colors: Default::default(),
+                        floats: Default::default(),
+                        render_type: None,
+                        render_queue: -1,
+                    },
+                    diffuse_texture: Some(i),
+                    transparent: false,
+                })
+                .collect(),
+            textures: (0..2)
+                .map(|_| Texture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                    srgb: false,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uses_submesh_ranges_and_base_vertices() {
+        let draws = prepare(&two_submesh_scene());
+        assert_eq!(draws.len(), 4);
+        for instance in draws.chunks_exact(2) {
+            assert_eq!(instance[0].submesh_index, 0);
+            assert_eq!(instance[0].indices.as_slice(), &[2, 0, 1]);
+            assert_eq!(instance[1].submesh_index, 1);
+            assert_eq!(instance[1].indices.as_slice(), &[5, 4, 3, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn shares_geometry_across_instances_with_different_textures() {
+        let draws = prepare(&two_submesh_scene());
+        assert_eq!(draws.len(), 4);
+        assert_ne!(draws[0].game_object_id, draws[2].game_object_id);
+        for submesh in 0..2 {
+            let first = &draws[submesh];
+            let second = &draws[submesh + 2];
+            assert_ne!(first.texture_index, second.texture_index);
+            assert!(Arc::ptr_eq(&first.indices, &second.indices));
+            assert!(Arc::ptr_eq(&first.vertices, &second.vertices));
+        }
+        assert!(!Arc::ptr_eq(&draws[0].indices, &draws[1].indices));
+        assert!(Arc::ptr_eq(&draws[0].vertices, &draws[1].vertices));
+    }
 }

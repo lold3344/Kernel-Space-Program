@@ -846,7 +846,7 @@ pub fn try_invoke(
             "get_Count" => Ok(Return(Value::I4(0))),
             "Contains" => Ok(Return(Value::I4(0))),
             "get_Item" => Ok(Return(Value::Null)),
-            "Add" | "set_Item" | "Insert" | "Remove" | "RemoveAt" | "Clear" => Ok(Void),
+            "Add" | "set_Item" | "Insert" | "Remove" | "RemoveAt" | "Clear" | "Sort" => Ok(Void),
             ".ctor" => Ok(Void),
             "GetEnumerator" => {
                 let r = vm.heap.alloc(Object::Handle {
@@ -872,6 +872,14 @@ pub fn try_invoke(
             }
             _ => Ok(NotAnIcall),
         },
+        // KeyCollection/ValueCollection stubs: Count=0, GetEnumerator=null.
+        _ if declaring.contains("KeyCollection") || declaring.contains("ValueCollection") => {
+            match name {
+                "get_Count" => Ok(Return(Value::I4(0))),
+                "GetEnumerator" => Ok(Return(Value::Null)),
+                _ => Ok(NotAnIcall),
+            }
+        }
         _ => Ok(NotAnIcall),
     }
 }

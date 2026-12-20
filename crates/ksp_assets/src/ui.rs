@@ -194,9 +194,10 @@ impl UiComponents {
                     (Some("d3e719b59ab71ba3f6b398058c866280"), Some(1392445389)) => {
                         ComponentKind::Button
                     }
-                    (Some("d3e719b59ab71ba3f6b398058c866280"), Some(708705254)) => {
-                        ComponentKind::Text
-                    }
+                    (
+                        Some("d3e719b59ab71ba3f6b398058c866280"),
+                        Some(708705254 | 1980459831 | 1301386320),
+                    ) => ComponentKind::Text,
                     (guid, _) => match guid {
                         Some("fe87c0e1cc204ed48ad3b37840f39efc") => ComponentKind::Image,
                         Some("0b2f6d8a4c4a0f74a9d2b23f09003e34") => ComponentKind::RawImage,
@@ -204,10 +205,12 @@ impl UiComponents {
                         // KSP's 3D button (TextProButton3D)
                         Some("961daef4ca694f094c5139b92f869edb") => ComponentKind::Button,
                         Some(
-                            // Unity Text, TMP_Text (UGUI), TextMeshPro (3D)
+                            // Unity Text, TMP_Text (UGUI), TextMeshPro (3D),
+                            // TextMeshProUGUI
                             "5f7201a12d95ffc409449d95f23cf332"
                             | "f4688fdb7df04437aeb418b961361dc5"
-                            | "6b73cf5b252fff5c70539651283ec326",
+                            | "6b73cf5b252fff5c70539651283ec326"
+                            | "3bcfafd99121172ca4330fa9cfc78cec",
                         ) => ComponentKind::Text,
                         _ if !data["m_OnClick"].is_badvalue() => ComponentKind::Button,
                         _ if !data["m_Sprite"].is_badvalue() => ComponentKind::Image,
