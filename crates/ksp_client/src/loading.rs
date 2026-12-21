@@ -11,7 +11,8 @@ pub struct Loading {
     reference_height: f32,
     screen: i64,
     progress: i64,
-    aspect: f32,
+    progress_layout: Vec<RectTransformLayout>,
+    screen_aspects: Vec<f32>,
     states: Vec<LoadingState>,
     started: Instant,
     fraction: f32,
@@ -55,12 +56,14 @@ impl Loading {
         let canvas_owner = local(&scaler["m_GameObject"])?;
         let mut textures = Vec::new();
         let mut states = Vec::new();
+        let mut screen_aspects = Vec::new();
         for state in tmp::array(&root, "screens")? {
             let mut state_textures = Vec::new();
             for png in tmp::array(state, "pngs")? {
                 let name = png.as_str().ok_or("Loading: invalid screen image name")?;
                 let bytes = std::fs::read(path.with_file_name(name)).map_err(|e| e.to_string())?;
                 let texture = decode_png(&bytes).map_err(|e| e.to_string())?;
+                screen_aspects.push(texture.width as f32 / texture.height as f32);
                 state_textures.push(textures.len());
                 textures.push(texture);
             }
@@ -76,7 +79,7 @@ impl Loading {
         }
         let image_refs = tmp::array(&root, "imageReferences")?;
         let mut progress = None;
-        let mut aspect = None;
+        let mut progress_rect = None;
         let mut elements = Vec::new();
         for graphic in tmp::array(&root, "graphics")? {
             let id = graphic["component"].as_i64().ok_or("Loading: missing graphic ID")?;
@@ -99,13 +102,13 @@ impl Loading {
                 let bytes = std::fs::read(path.with_file_name(png)).map_err(|e| e.to_string())?;
                 decode_png(&bytes).map_err(|e| e.to_string())?
             };
-            if id == screen {
-                aspect = Some(component(205).and_then(|d| tmp::scalar(d, "m_AspectRatio"))? as f32);
-            }
-            if owner == progress_owner { progress = Some(id); }
             let color = ["r", "g", "b", "a"].map(|key| tmp::scalar(&data["m_Color"], key));
             let [r, g, b, a] = color;
             let color = [r? as f32, g? as f32, b? as f32, a? as f32];
+            if owner == progress_owner {
+                progress = Some(id);
+                progress_rect = Some(chain.clone());
+            }
             let index = textures.len();
             textures.push(texture);
             let graphic = if id == screen {
@@ -128,12 +131,21 @@ impl Loading {
             let color = [r? as f32, g? as f32, b? as f32, a? as f32];
             let text = data["m_text"].as_str().ok_or("Loading: TMP text missing")?;
             let size = tmp::scalar(data, "m_fontSize")? as f32;
-            elements.push((order, Element {
+            let mut element = Element {
                 id,
                 parent_chain: chain,
                 graphic: Graphic::Text(text.to_owned(), size, 0),
                 color,
-            }));
+            };
+            if id == 127 {
+                continue;
+            }
+            if id == 129 {
+                if let Some(layout) = &progress_rect {
+                    element.parent_chain = layout.clone();
+                }
+            }
+            elements.push((order, element));
         }
         elements.sort_by(|a, b| a.0.cmp(&b.0));
         canvas.elements = elements.into_iter().map(|(_, e)| e).collect();
@@ -143,7 +155,8 @@ impl Loading {
             reference_height,
             screen,
             progress: progress.ok_or("Loading: missing progress image")?,
-            aspect: aspect.ok_or("Loading: missing screen aspect")?,
+            progress_layout: progress_rect.ok_or("Loading: missing progress bounds")?,
+            screen_aspects,
             states,
             started: Instant::now(),
             fraction: 0.0,
@@ -166,7 +179,7 @@ impl Loading {
         }
     }
 
-    pub fn screen(&self) -> (usize, f32) {
+    pub fn screen(&self) -> (usize, f32, f32) {
         let elapsed = self.started.elapsed().as_secs_f32();
         let mut cursor = 0.0;
         for state in &self.states {
@@ -182,13 +195,14 @@ impl Loading {
                         (1.0 - (local - state.fade_in - state.display)
                             / state.fade_out.max(f32::EPSILON)).clamp(0.0, 1.0)
                     };
-                    return (texture, alpha);
+                    return (texture, alpha, self.screen_aspects[texture]);
                 }
                 cursor += duration;
             }
         }
         let last = self.states.last().expect("validated non-empty states");
-        (*last.textures.last().expect("validated non-empty images"), 1.0)
+        let texture = *last.textures.last().expect("validated non-empty images");
+        (texture, 1.0, self.screen_aspects[texture])
     }
 
     pub fn rect(&self, element: &Element, w: f32, h: f32) -> OverlayRect {
@@ -199,14 +213,20 @@ impl Loading {
         r.width *= scale;
         r.height *= scale;
         if element.id == self.screen {
-            let width = r.width.min(r.height * self.aspect);
-            let height = width / self.aspect;
-            r.x += (r.width - width) * 0.5;
-            r.y += (r.height - height) * 0.5;
-            r.width = width;
-            r.height = height;
+            r = OverlayRect { x: 0.0, y: 0.0, width: w, height: h, ..r };
         } else if element.id == self.progress {
             r.width *= self.fraction;
+        } else if matches!(element.id, 127 | 129) {
+            let bar = Element {
+                id: self.progress,
+                parent_chain: self.progress_layout.clone(),
+                graphic: Graphic::Image(0),
+                color: [1.0; 4],
+            }.rect(w / scale, self.reference_height);
+            r.x = bar.x * scale;
+            r.y = bar.y * scale;
+            r.width = bar.width * scale;
+            r.height = bar.height * scale;
         }
         r
     }

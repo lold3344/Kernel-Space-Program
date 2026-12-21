@@ -784,18 +784,27 @@ impl Canvas {
                 {
                     break None;
                 }
-                // A disabled or world-space Canvas is a boundary, never a fallback.
                 if let Some(&(enabled, world, sort)) = canvases.get(go) {
-                    if world {
-                        if enabled && component.kind == ComponentKind::Text {
-                            result.diagnostics.push(format!(
-                                "UI text {}: unsupported World Space Canvas {}",
-                                component.file_id, go
-                            ));
-                        }
+                    if !enabled {
                         break None;
                     }
-                    break enabled.then_some(sort);
+                    if !world {
+                        break Some(sort);
+                    }
+                    // A nested world-space Canvas can still be a layout group
+                    // inside a screen-space Canvas. Continue to its parent so
+                    // the enclosing screen Canvas owns the final viewport.
+                    if let Some(parent) = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0) {
+                        current_rt = Some(parent);
+                        continue;
+                    }
+                    if component.kind == ComponentKind::Text {
+                        result.diagnostics.push(format!(
+                            "UI text {}: unsupported root World Space Canvas {}",
+                            component.file_id, go
+                        ));
+                    }
+                    break None;
                 }
                 // Collect layout only from RectTransform; plain Transform is pass-through.
                 if *is_rect && let Ok(layout) = RectTransformLayout::from_yaml(rt) {

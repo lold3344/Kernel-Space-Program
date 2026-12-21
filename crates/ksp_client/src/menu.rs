@@ -15,6 +15,7 @@ pub struct Menu {
     near_sq: f64,
     far_sq: f64,
     faded_objects: std::collections::HashSet<i64>,
+    stage_targets: Vec<([f64; 3], [f64; 4])>,
 }
 
 fn local(pointer: &Yaml) -> Result<i64, String> {
@@ -65,6 +66,20 @@ impl Menu {
             Ok((position, normalize(rotation)))
         };
         let (position, rotation) = pose("initialPoint")?;
+        let mut stage_targets = Vec::new();
+        for pivot in super::tmp::array(data, "camPivots")? {
+            let id = local(&pivot["targetPoint"])?;
+            let mut node = graph.nodes.iter().find(|n| n.transform_id == id)
+                .ok_or("MainMenuEnvLogic: stage target missing in graph")?;
+            let position = std::array::from_fn(|i| node.world_matrix[i][3]);
+            let mut rotation = node.local_rotation;
+            while let Some(parent) = node.parent {
+                node = graph.nodes.iter().find(|n| n.transform_id == parent)
+                    .ok_or("MainMenuEnvLogic: stage target parent missing")?;
+                rotation = product(node.local_rotation, rotation);
+            }
+            stage_targets.push((position, normalize(rotation)));
+        }
         let (target, target_rotation) = pose("targetPoint")?;
         let speed = super::tmp::scalar(data, "cameraChaseSpeed")?;
         let near = super::tmp::scalar(data, "fadeStartDistance")?;
@@ -83,7 +98,7 @@ impl Menu {
             }
         }
         graph.set_active(area, true)?;
-        Ok(Self { camera, area, position, velocity: [0.0; 3], target, rotation, target_rotation, speed,
+        Ok(Self { camera, area, position, velocity: [0.0; 3], target, rotation, target_rotation, speed, stage_targets,
             near_sq: near * near, far_sq: far * far, faded_objects })
     }
 
@@ -112,6 +127,19 @@ impl Menu {
             camera.world_matrix = ksp_assets::scene_graph::matrix(self.position, self.rotation, [1.0; 3]);
         }
     }
+
+    pub fn camera_id(&self) -> i64 {
+        self.camera
+    }
+
+    pub fn go_to_stage(&mut self, stage: usize) {
+        if let Some((target, rotation)) = self.stage_targets.get(stage).copied() {
+            self.target = target;
+            self.target_rotation = rotation;
+            self.velocity = [0.0; 3];
+        }
+    }
+
 
     #[allow(dead_code)]
     pub fn fade(&self, owner: i64, world: [[f64; 4]; 4]) -> f32 {
