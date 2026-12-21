@@ -30,9 +30,9 @@ rustc-ice-*.txt
 /target
 CLAUDE.md
 MIGRATION_MAP.md
-TODO.md
 REVIEW.md
 crates/rustydotnet/AGENTS.md
 AWAKE_ERRORS.md
 SCENES.md
 TODO.md
+AGENTS.md
