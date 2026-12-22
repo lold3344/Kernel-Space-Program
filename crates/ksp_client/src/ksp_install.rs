@@ -23,12 +23,9 @@ pub fn assets_root() -> PathBuf {
 pub fn managed_assembly() -> Result<PathBuf, String> {
     let candidates = [
         // AssetRipper "Unity project" export layout (current export).
-        Path::new(EXPORT_ROOT)
-            .join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
-        Path::new(EXPORT_ROOT)
-            .join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
-        Path::new(EXPORT_ROOT)
-            .join("Managed/Assembly-CSharp.dll"),
+        Path::new(EXPORT_ROOT).join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
+        Path::new(EXPORT_ROOT).join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
+        Path::new(EXPORT_ROOT).join("Managed/Assembly-CSharp.dll"),
         Path::new(STEAM_ROOT).join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
     ];
     for path in &candidates {

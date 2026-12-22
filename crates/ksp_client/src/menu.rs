@@ -1,5 +1,8 @@
 //! First-visit MainMenuEnvLogic behavior backed by recovered serialized references.
-use ksp_assets::{scene_graph::{Camera, SceneGraph}, unity::Scene};
+use ksp_assets::{
+    scene_graph::{Camera, SceneGraph},
+    unity::Scene,
+};
 use yaml_rust2::Yaml;
 
 #[allow(dead_code)]
@@ -22,15 +25,21 @@ fn local(pointer: &Yaml) -> Result<i64, String> {
     if pointer["m_FileID"].as_i64() != Some(0) {
         return Err("MainMenuEnvLogic: expected a scene-local reference".into());
     }
-    pointer["m_PathID"].as_i64().ok_or_else(|| "MainMenuEnvLogic: missing reference path ID".into())
+    pointer["m_PathID"]
+        .as_i64()
+        .ok_or_else(|| "MainMenuEnvLogic: missing reference path ID".into())
 }
 
 impl Menu {
     pub fn read(recovery: &Yaml, scene: &Scene, graph: &mut SceneGraph) -> Result<Self, String> {
         let entry = &recovery["mainMenuEnvLogic"];
         let data = &entry["data"];
-        let id = entry["pathID"].as_i64().ok_or("MainMenuEnvLogic: missing component ID")?;
-        let doc = scene.document(id).filter(|doc| doc.class_id == 114 && !doc.stripped)
+        let id = entry["pathID"]
+            .as_i64()
+            .ok_or("MainMenuEnvLogic: missing component ID")?;
+        let doc = scene
+            .document(id)
+            .filter(|doc| doc.class_id == 114 && !doc.stripped)
             .ok_or("MainMenuEnvLogic: component absent in scene")?;
         let live = &doc.data["MonoBehaviour"];
         let owner = local(&data["m_GameObject"])?;
@@ -39,9 +48,14 @@ impl Menu {
             || live["m_GameObject"]["fileID"].as_i64() != Some(owner)
             || live["m_Enabled"].as_i64() != Some(1)
             || data["m_Enabled"].as_i64() != Some(1)
-            || !graph.nodes.iter().any(|n| n.game_object_id == owner && n.active_in_hierarchy)
+            || !graph
+                .nodes
+                .iter()
+                .any(|n| n.game_object_id == owner && n.active_in_hierarchy)
         {
-            return Err("MainMenuEnvLogic: recovered component does not match active scene owner".into());
+            return Err(
+                "MainMenuEnvLogic: recovered component does not match active scene owner".into(),
+            );
         }
         // MainMenuVisited and static CameraStage start false and zero respectively.
         let area = match local(&data["startingArea"])? {
@@ -49,17 +63,29 @@ impl Menu {
             id => id,
         };
         let camera = local(&data["landscapeCamera"])?;
-        if !graph.cameras(scene)?.iter().any(|c| c.component_id == camera && c.enabled && c.active_in_hierarchy) {
-            return Err("MainMenuEnvLogic: landscape camera does not match an active scene camera".into());
+        if !graph
+            .cameras(scene)?
+            .iter()
+            .any(|c| c.component_id == camera && c.enabled && c.active_in_hierarchy)
+        {
+            return Err(
+                "MainMenuEnvLogic: landscape camera does not match an active scene camera".into(),
+            );
         }
         let pose = |key: &str| -> Result<_, String> {
             let id = local(&data["camPivots"][0][key])?;
-            let mut node = graph.nodes.iter().find(|n| n.transform_id == id)
+            let mut node = graph
+                .nodes
+                .iter()
+                .find(|n| n.transform_id == id)
                 .ok_or_else(|| format!("MainMenuEnvLogic: stage 0 {key} missing in graph"))?;
             let position = std::array::from_fn(|i| node.world_matrix[i][3]);
             let mut rotation = node.local_rotation;
             while let Some(parent) = node.parent {
-                node = graph.nodes.iter().find(|n| n.transform_id == parent)
+                node = graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.transform_id == parent)
                     .ok_or("MainMenuEnvLogic: stage pivot parent missing")?;
                 rotation = product(node.local_rotation, rotation);
             }
@@ -69,12 +95,18 @@ impl Menu {
         let mut stage_targets = Vec::new();
         for pivot in super::tmp::array(data, "camPivots")? {
             let id = local(&pivot["targetPoint"])?;
-            let mut node = graph.nodes.iter().find(|n| n.transform_id == id)
+            let mut node = graph
+                .nodes
+                .iter()
+                .find(|n| n.transform_id == id)
                 .ok_or("MainMenuEnvLogic: stage target missing in graph")?;
             let position = std::array::from_fn(|i| node.world_matrix[i][3]);
             let mut rotation = node.local_rotation;
             while let Some(parent) = node.parent {
-                node = graph.nodes.iter().find(|n| n.transform_id == parent)
+                node = graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.transform_id == parent)
                     .ok_or("MainMenuEnvLogic: stage target parent missing")?;
                 rotation = product(node.local_rotation, rotation);
             }
@@ -88,28 +120,52 @@ impl Menu {
             return Err("MainMenuEnvLogic: invalid chase speed or fade range".into());
         }
         let mut faded_objects = std::collections::HashSet::new();
-        for (field, class, type_name) in [("uiRenderers", 23, "MeshRenderer"), ("uiTexts", 114, "MonoBehaviour")] {
+        for (field, class, type_name) in [
+            ("uiRenderers", 23, "MeshRenderer"),
+            ("uiTexts", 114, "MonoBehaviour"),
+        ] {
             for ptr in super::tmp::array(data, field)? {
                 let id = local(ptr)?;
-                let object = scene.document(id).filter(|doc| doc.class_id == class)
+                let object = scene
+                    .document(id)
+                    .filter(|doc| doc.class_id == class)
                     .and_then(|doc| doc.data[type_name]["m_GameObject"]["fileID"].as_i64())
                     .ok_or_else(|| format!("MainMenuEnvLogic: invalid {field} component {id}"))?;
                 faded_objects.insert(object);
             }
         }
         graph.set_active(area, true)?;
-        Ok(Self { camera, area, position, velocity: [0.0; 3], target, rotation, target_rotation, speed, stage_targets,
-            near_sq: near * near, far_sq: far * far, faded_objects })
+        Ok(Self {
+            camera,
+            area,
+            position,
+            velocity: [0.0; 3],
+            target,
+            rotation,
+            target_rotation,
+            speed,
+            stage_targets,
+            near_sq: near * near,
+            far_sq: far * far,
+            faded_objects,
+        })
     }
 
     #[allow(dead_code)]
     pub fn description(&self) -> String {
-        format!("MainMenuEnvLogic: first visit, stage 0, starting area {}, landscape camera {}; revisits and stage changes are not yet wired", self.area, self.camera)
+        format!(
+            "MainMenuEnvLogic: first visit, stage 0, starting area {}, landscape camera {}; revisits and stage changes are not yet wired",
+            self.area, self.camera
+        )
     }
 
     #[allow(dead_code)]
     pub fn advance(&mut self, dt: f64, cameras: &mut [Camera]) {
-        let dt = dt.min(0.04);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.04)
+        } else {
+            0.0
+        };
         // Unity's SmoothDamp (unlimited max speed) and Quaternion.Lerp.
         let omega = 2.0 / self.speed;
         let x = omega * dt;
@@ -121,10 +177,24 @@ impl Menu {
             self.position[axis] = self.target[axis] + (change + temp) * decay;
         }
         let t = (self.speed * dt).clamp(0.0, 1.0);
-        let sign = if self.rotation.iter().zip(self.target_rotation).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
-        self.rotation = normalize(std::array::from_fn(|i| (1.0 - t) * self.rotation[i] + t * sign * self.target_rotation[i]));
+        let sign = if self
+            .rotation
+            .iter()
+            .zip(self.target_rotation)
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            < 0.0
+        {
+            -1.0
+        } else {
+            1.0
+        };
+        self.rotation = normalize(std::array::from_fn(|i| {
+            (1.0 - t) * self.rotation[i] + t * sign * self.target_rotation[i]
+        }));
         if let Some(camera) = cameras.iter_mut().find(|c| c.component_id == self.camera) {
-            camera.world_matrix = ksp_assets::scene_graph::matrix(self.position, self.rotation, [1.0; 3]);
+            camera.world_matrix =
+                ksp_assets::scene_graph::matrix(self.position, self.rotation, [1.0; 3]);
         }
     }
 
@@ -140,17 +210,25 @@ impl Menu {
         }
     }
 
-
     #[allow(dead_code)]
     pub fn fade(&self, owner: i64, world: [[f64; 4]; 4]) -> f32 {
-        if !self.faded_objects.contains(&owner) { return 1.0; }
-        let distance_sq: f64 = (0..3).map(|i| (world[i][3] - self.position[i]).powi(2)).sum();
+        if !self.faded_objects.contains(&owner) {
+            return 1.0;
+        }
+        let distance_sq: f64 = (0..3)
+            .map(|i| (world[i][3] - self.position[i]).powi(2))
+            .sum();
         ((self.far_sq - distance_sq) / (self.far_sq - self.near_sq)).clamp(0.0, 1.0) as f32
     }
 }
 
 fn product([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
-    [w*a + x*d + y*c - z*b, w*b - x*c + y*d + z*a, w*c + x*b - y*a + z*d, w*d - x*a - y*b - z*c]
+    [
+        w * a + x * d + y * c - z * b,
+        w * b - x * c + y * d + z * a,
+        w * c + x * b - y * a + z * d,
+        w * d - x * a - y * b - z * c,
+    ]
 }
 
 fn normalize(q: [f64; 4]) -> [f64; 4] {

@@ -101,7 +101,9 @@ mod tests {
 
     #[test]
     fn original_mun_texture_when_available() {
-        let Some(root) = crate::install_root() else { return };
+        let Some(root) = crate::install_root() else {
+            return;
+        };
         let path = root.join("Assets/Texture2D/NewMunSurfaceMapDiffuse.png");
         let Ok(bytes) = std::fs::read(&path) else {
             return;

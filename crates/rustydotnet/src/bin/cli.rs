@@ -170,7 +170,14 @@ fn run_cmd(a: &Args) -> ExitCode {
                             let _ = write!(io::stderr(), "{text}");
                         }
                     }
-                    Event::Trace { il_offset, op, operand, stack_depth, stack_top, method_rid: _ } => {
+                    Event::Trace {
+                        il_offset,
+                        op,
+                        operand,
+                        stack_depth,
+                        stack_top,
+                        method_rid: _,
+                    } => {
                         let top = stack_top
                             .as_deref()
                             .map(|t| format!(" => {t}"))
@@ -188,12 +195,18 @@ fn run_cmd(a: &Args) -> ExitCode {
                     }
                     Event::Exception { type_name, message } => {
                         if a.json {
-                            println!("{}", json!({"kind":"exception","type":type_name,"message":message}));
+                            println!(
+                                "{}",
+                                json!({"kind":"exception","type":type_name,"message":message})
+                            );
                         }
                     }
                     Event::EngineError { kind, message } => {
                         if a.json {
-                            println!("{}", json!({"kind":"error","category":kind,"message":message}));
+                            println!(
+                                "{}",
+                                json!({"kind":"error","category":kind,"message":message})
+                            );
                         }
                     }
                 }
@@ -289,7 +302,10 @@ fn disasm_cmd(a: &Args) -> ExitCode {
             Ok(r) => r,
             Err(_) => continue,
         };
-        out.push_str(&format!("\n.method rid={} rva=0x{:08X} name={}\n", rid, row.rva, row.name));
+        out.push_str(&format!(
+            "\n.method rid={} rva=0x{:08X} name={}\n",
+            rid, row.rva, row.name
+        ));
         if row.rva != 0 {
             match rustydotnet::il::MethodBody::decode(&asm.pe, row.rva) {
                 Ok(body) => {

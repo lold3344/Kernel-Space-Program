@@ -141,7 +141,10 @@ mod tests {
         fs::write(root.join("nested").join("é.txt"), b"hello").unwrap();
         let output = temp.0.join("manifest");
         run(&root, &output).unwrap();
-        assert_eq!(fs::read_to_string(output).unwrap(), "# ksp-inventory-v1: percent-encoded UTF-8 path<TAB>size in bytes\nnested/%C3%A9.txt\t5\nz%25file\t3\n");
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            "# ksp-inventory-v1: percent-encoded UTF-8 path<TAB>size in bytes\nnested/%C3%A9.txt\t5\nz%25file\t3\n"
+        );
         assert_eq!(fs::read(root.join("z%file")).unwrap(), b"abc");
     }
 

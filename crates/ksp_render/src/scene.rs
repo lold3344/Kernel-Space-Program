@@ -7,10 +7,10 @@
 //! changes. The render pass must have one color attachment and a depth attachment;
 //! clear depth to 0 and use reversed-Z projection. Viewport and scissor are dynamic.
 
-use ash::{vk, Device};
+use ash::{Device, vk};
 use gpu_allocator::{
-    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator},
     MemoryLocation,
+    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator},
 };
 use std::{
     ffi::CString,
@@ -432,7 +432,11 @@ impl Scene {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        let extent = vk::Extent3D { width, height, depth: 1 };
+        let extent = vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        };
         let (staging, staging_mem) = self.buffer(rgba, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let result: Result<(), String> = (|| {
             let pool = self
@@ -514,13 +518,17 @@ impl Scene {
                 &[],
                 &[barrier],
             );
-            self.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| e.to_string())?;
             let commands = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
             self.device
                 .queue_submit(queue, &submit, vk::Fence::null())
                 .map_err(|e| e.to_string())?;
-            self.device.queue_wait_idle(queue).map_err(|e| e.to_string())?;
+            self.device
+                .queue_wait_idle(queue)
+                .map_err(|e| e.to_string())?;
             self.device.destroy_command_pool(pool, None);
             Ok(())
         })();

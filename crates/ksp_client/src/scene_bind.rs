@@ -84,14 +84,15 @@ pub fn bind_scene(
             1 => Some(doc.file_id),
             _ => scene_component_owner(doc),
         };
-        let node = game_object_id
-            .and_then(|id| graph.nodes.iter().find(|n| n.game_object_id == id));
+        let node =
+            game_object_id.and_then(|id| graph.nodes.iter().find(|n| n.game_object_id == id));
         let game_object_id = match game_object_id {
             Some(id) if node.is_some() => id,
             Some(id) => {
-                report
-                    .notes
-                    .push(format!("document {}: GameObject {id} not in scene graph", doc.file_id));
+                report.notes.push(format!(
+                    "document {}: GameObject {id} not in scene graph",
+                    doc.file_id
+                ));
                 continue;
             }
             None => {
@@ -102,15 +103,24 @@ pub fn bind_scene(
             }
         };
         let (class_id, type_fullname, managed_obj_id) = match doc.class_id {
-            1 => (1, "UnityEngine.GameObject".into(), i64::from(rt.alloc_handle())),
-            114 => match resolve_script_class(rt, index, doc.data["MonoBehaviour"]["m_Script"]["guid"].as_str()) {
+            1 => (
+                1,
+                "UnityEngine.GameObject".into(),
+                i64::from(rt.alloc_handle()),
+            ),
+            114 => match resolve_script_class(
+                rt,
+                index,
+                doc.data["MonoBehaviour"]["m_Script"]["guid"].as_str(),
+            ) {
                 Some(name) => {
                     let this = rt
                         .instantiate(&name)
                         .map_err(|e| format!("document {}: {e}", doc.file_id))?
                         .expect("resolved class must instantiate");
-                    let obj_id = value_id(&this)
-                        .ok_or_else(|| format!("document {}: instance has no identity", doc.file_id))?;
+                    let obj_id = value_id(&this).ok_or_else(|| {
+                        format!("document {}: instance has no identity", doc.file_id)
+                    })?;
                     report.behaviours.push((doc.file_id, name.clone(), this));
                     (114, name.to_string(), obj_id)
                 }
@@ -162,7 +172,12 @@ pub fn bind_scene(
                 .find(|n| n.transform_id == transform)
                 .map(|n| n.game_object_id)
         });
-        rt.host(|host| host.game_objects.entry(node.game_object_id).or_default().parent = parent);
+        rt.host(|host| {
+            host.game_objects
+                .entry(node.game_object_id)
+                .or_default()
+                .parent = parent
+        });
     }
 
     // Second pass: every reference is registered, so serialized fields can
@@ -173,7 +188,9 @@ pub fn bind_scene(
             .ok_or_else(|| format!("behaviour document {file_id} vanished"))?;
         let data = &doc.data["MonoBehaviour"];
         let Some(map) = data.as_hash() else {
-            report.notes.push(format!("document {file_id}: malformed MonoBehaviour body"));
+            report
+                .notes
+                .push(format!("document {file_id}: malformed MonoBehaviour body"));
             continue;
         };
         for (key, value) in map {
@@ -184,9 +201,9 @@ pub fn bind_scene(
             match serialized_value(rt, value, &by_document) {
                 Ok(v) => {
                     if !rt.set_field(&this, field, v)? {
-                        report
-                            .notes
-                            .push(format!("document {file_id}: {type_fullname} has no field {field}"));
+                        report.notes.push(format!(
+                            "document {file_id}: {type_fullname} has no field {field}"
+                        ));
                     }
                 }
                 Err(reason) => report
@@ -211,7 +228,12 @@ fn serialized_value(
         return Ok(Value::Null);
     }
     if let Some(hash) = value.as_hash() {
-        if hash.len() == 1 && hash.keys().next().is_some_and(|k| k.as_str() == Some("fileID")) {
+        if hash.len() == 1
+            && hash
+                .keys()
+                .next()
+                .is_some_and(|k| k.as_str() == Some("fileID"))
+        {
             let file_id = value["fileID"].as_i64().unwrap_or(0);
             return Ok(match by_document.get(&file_id) {
                 Some(&obj_id) => Value::Ref(obj_id as u32),
@@ -385,7 +407,12 @@ mod tests {
         // Awake needs the four UI fields injected; the scene serializes them
         // as absent, so binding leaves them null and the runtime NRE path
         // stays testable. m_Enabled, however, is real YAML and must land.
-        for field in ["tipsText", "scrollBar", "scrollBarText", "scrollBarTextMasked"] {
+        for field in [
+            "tipsText",
+            "scrollBar",
+            "scrollBarText",
+            "scrollBarTextMasked",
+        ] {
             assert_eq!(
                 rt.field_is_null(&this, field).unwrap(),
                 Some(true),
@@ -403,11 +430,19 @@ mod tests {
             .expect("GameSettings must resolve")
             .clone();
         assert_eq!(rt.field_i4(&settings, "overrideSettings").unwrap(), Some(0));
-        assert!(!rt.field_is_null(&settings, "configFilePath").unwrap().unwrap());
+        assert!(
+            !rt.field_is_null(&settings, "configFilePath")
+                .unwrap()
+                .unwrap()
+        );
 
         // Every MonoBehaviour in the scene either resolved to a real class or
         // produced an explicit note — nothing vanished silently.
-        let mono_count = scene.documents().iter().filter(|d| d.class_id == 114).count();
+        let mono_count = scene
+            .documents()
+            .iter()
+            .filter(|d| d.class_id == 114)
+            .count();
         let noted = report
             .notes
             .iter()
@@ -433,9 +468,10 @@ mod tests {
             if name.as_ref() != "CanvasPixelPerfectHandler" {
                 continue;
             }
-            let serialized = scene.document(*file_id).unwrap().data["MonoBehaviour"]["canvas"]["fileID"]
-                .as_i64()
-                .expect("CanvasPixelPerfectHandler must serialize canvas");
+            let serialized =
+                scene.document(*file_id).unwrap().data["MonoBehaviour"]["canvas"]["fileID"]
+                    .as_i64()
+                    .expect("CanvasPixelPerfectHandler must serialize canvas");
             let canvas = rt
                 .field_value(this, "canvas")
                 .unwrap()
@@ -454,7 +490,10 @@ mod tests {
             });
             checked += 1;
         }
-        assert!(checked > 0, "ksploading.unity has CanvasPixelPerfectHandlers");
+        assert!(
+            checked > 0,
+            "ksploading.unity has CanvasPixelPerfectHandlers"
+        );
     }
 
     #[test]
@@ -490,7 +529,10 @@ mod tests {
         // LoadingScreen has no namespace; KSP.UI.ProgressBar does.
         let names = rt.typedef_fullnames();
         assert_eq!(
-            names.iter().filter(|n| n.rsplit('.').next() == Some("LoadingScreen")).count(),
+            names
+                .iter()
+                .filter(|n| n.rsplit('.').next() == Some("LoadingScreen"))
+                .count(),
             1
         );
         assert!(names.iter().any(|n| n == "KSP.UI.ProgressBar"));
@@ -511,7 +553,10 @@ mod tests {
         let mut rt = runtime();
         let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
         assert!(
-            report.behaviours.iter().any(|(_, n, _)| n.as_ref() == "LoadingScreen"),
+            report
+                .behaviours
+                .iter()
+                .any(|(_, n, _)| n.as_ref() == "LoadingScreen"),
             "LoadingScreen must be bound"
         );
         // Awake batch: behaviours without Awake are skipped; the ones that

@@ -315,7 +315,11 @@ mod tests {
         // Resource 2 limits the routed drain; thrust follows availability while
         // the consumed mass reflects what actually left the tanks.
         assert_eq!(burn.thrust, 1200.0);
-        assert!((burn.consumed_mass - 0.4).abs() < 1e-9, "{}", burn.consumed_mass);
+        assert!(
+            (burn.consumed_mass - 0.4).abs() < 1e-9,
+            "{}",
+            burn.consumed_mass
+        );
     }
     #[test]
     fn capacity_validation_and_invalid_ticks_are_atomic() {

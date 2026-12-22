@@ -321,8 +321,11 @@ mod tests {
 
     #[test]
     fn inspect_orbit_materials() {
-        let Some(root) = crate::install_root() else { return };
-        let root = root.join("Assets"); let root = root.as_path();
+        let Some(root) = crate::install_root() else {
+            return;
+        };
+        let root = root.join("Assets");
+        let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };
@@ -365,8 +368,11 @@ mod tests {
 
     #[test]
     fn original_menu_logo_mesh_when_available() {
-        let Some(root) = crate::install_root() else { return };
-        let root = root.join("Assets"); let root = root.as_path();
+        let Some(root) = crate::install_root() else {
+            return;
+        };
+        let root = root.join("Assets");
+        let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };
@@ -386,8 +392,11 @@ mod tests {
 
     #[test]
     fn original_menu_links_mun_mesh_when_available() {
-        let Some(root) = crate::install_root() else { return };
-        let root = root.join("Assets"); let root = root.as_path();
+        let Some(root) = crate::install_root() else {
+            return;
+        };
+        let root = root.join("Assets");
+        let root = root.as_path();
         let Ok(input) = fs::read_to_string(root.join("_Scenes/kspMainMenu.unity")) else {
             return;
         };

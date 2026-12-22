@@ -9,7 +9,11 @@ mod scene_bind;
 mod tmp;
 mod unity_host;
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use ksp_assets::{
     SceneAssets,
@@ -33,6 +37,7 @@ const ROTATO_GUID: &str = "467fc36737e08a564fe92596e3cda79b";
 const MAIN_MENU_ENV_GUID: &str = "d981c5578599edd6e4c118844d28a503";
 const FIXED_STEP: f64 = 0.02;
 const WINDOW_TITLE: &str = "Kernel Space Program";
+static GUID_INDEX: OnceLock<Arc<GuidIndex>> = OnceLock::new();
 
 fn load_window_icon() -> Option<winit::window::Icon> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,11 +45,19 @@ fn load_window_icon() -> Option<winit::window::Icon> {
         .join("..")
         .join("KernelSpaceProgram.ico");
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 22 || &bytes[0..4] != [0, 0, 1, 0] {
+    if bytes.len() < 22 || bytes[0..4] != [0, 0, 1, 0] {
         return None;
     }
-    let entry_width = if bytes[6] == 0 { 256 } else { u32::from(bytes[6]) };
-    let entry_height = if bytes[7] == 0 { 256 } else { u32::from(bytes[7]) };
+    let entry_width = if bytes[6] == 0 {
+        256
+    } else {
+        u32::from(bytes[6])
+    };
+    let entry_height = if bytes[7] == 0 {
+        256
+    } else {
+        u32::from(bytes[7])
+    };
     let bit_count = u16::from_le_bytes([bytes[12], bytes[13]]);
     let image_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
     let image_offset = u32::from_le_bytes(bytes[18..22].try_into().ok()?) as usize;
@@ -73,7 +86,12 @@ fn load_window_icon() -> Option<winit::window::Icon> {
         for x in 0..source_width {
             let src = x * 4;
             let dst = ((y + y_offset) * canvas + x + x_offset) * 4;
-            rgba[dst..dst + 4].copy_from_slice(&[row[src + 2], row[src + 1], row[src], row[src + 3]]);
+            rgba[dst..dst + 4].copy_from_slice(&[
+                row[src + 2],
+                row[src + 1],
+                row[src],
+                row[src + 3],
+            ]);
         }
     }
     winit::window::Icon::from_rgba(rgba, canvas as u32, canvas as u32).ok()
@@ -234,31 +252,92 @@ struct MenuButton {
 
 impl MenuButton {
     fn collect(scene: &Scene, graph: &SceneGraph) -> Vec<Self> {
-        scene.documents().iter().filter(|doc| doc.class_id == 65).filter_map(|doc| {
-            let data = &doc.data["BoxCollider"];
-            if data["m_Enabled"].as_i64() == Some(0) { return None; }
-            let owner = data["m_GameObject"]["fileID"].as_i64()?;
-            let node = graph.nodes.iter().find(|node| node.game_object_id == owner)?;
-            if !matches!(node.name.as_str(), "BaseMissions" | "New Game" | "Continue Game" | "Addons" | "Community" | "Start Game" | "Credits" | "Settings" | "Quit" | "MissionBuilder" | "PlayMissions" | "Scenarios" | "Back" | "Merch" | "Training" | "BuyMakingHistory" | "BuySerenity") { return None; }
-            let mut root = node.game_object_id;
-            let mut parent = node.parent;
-            while let Some(transform) = parent {
-                let Some(ancestor) = graph.nodes.iter().find(|ancestor| ancestor.transform_id == transform) else { break };
-                if ancestor.name.starts_with("stage ") { root = ancestor.game_object_id; break; }
-                parent = ancestor.parent;
-            }
-            let vector = |key: &str| -> Option<[f64; 3]> {
-                let value = &data[key];
-                Some(std::array::from_fn(|i| value[["x", "y", "z"][i]].as_f64().or_else(|| value[["x", "y", "z"][i]].as_i64().map(|n| n as f64)).unwrap_or(0.0)))
-            };
-            Some(Self { owner, root, world_matrix: node.world_matrix, center: vector("m_Center")?, size: vector("m_Size")?, name: node.name.clone() })
-        }).collect()
+        scene
+            .documents()
+            .iter()
+            .filter(|doc| doc.class_id == 65)
+            .filter_map(|doc| {
+                let data = &doc.data["BoxCollider"];
+                if data["m_Enabled"].as_i64() == Some(0) {
+                    return None;
+                }
+                let owner = data["m_GameObject"]["fileID"].as_i64()?;
+                let node = graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.game_object_id == owner)?;
+                if !matches!(
+                    node.name.as_str(),
+                    "BaseMissions"
+                        | "New Game"
+                        | "Continue Game"
+                        | "Addons"
+                        | "Community"
+                        | "Start Game"
+                        | "Credits"
+                        | "Settings"
+                        | "Quit"
+                        | "MissionBuilder"
+                        | "PlayMissions"
+                        | "Scenarios"
+                        | "Back"
+                        | "Merch"
+                        | "Training"
+                        | "BuyMakingHistory"
+                        | "BuySerenity"
+                ) {
+                    return None;
+                }
+                let mut root = node.game_object_id;
+                let mut parent = node.parent;
+                while let Some(transform) = parent {
+                    let Some(ancestor) = graph
+                        .nodes
+                        .iter()
+                        .find(|ancestor| ancestor.transform_id == transform)
+                    else {
+                        break;
+                    };
+                    if ancestor.name.starts_with("stage ") {
+                        root = ancestor.game_object_id;
+                        break;
+                    }
+                    parent = ancestor.parent;
+                }
+                let vector = |key: &str| -> Option<[f64; 3]> {
+                    let value = &data[key];
+                    Some(std::array::from_fn(|i| {
+                        value[["x", "y", "z"][i]]
+                            .as_f64()
+                            .or_else(|| value[["x", "y", "z"][i]].as_i64().map(|n| n as f64))
+                            .unwrap_or(0.0)
+                    }))
+                };
+                Some(Self {
+                    owner,
+                    root,
+                    world_matrix: node.world_matrix,
+                    center: vector("m_Center")?,
+                    size: vector("m_Size")?,
+                    name: node.name.clone(),
+                })
+            })
+            .collect()
     }
 
-    fn hit(&self, point: [f32; 2], extent: [f32; 2], camera: &Camera, world: [[f64; 4]; 4]) -> Option<f64> {
+    fn hit(
+        &self,
+        point: [f32; 2],
+        extent: [f32; 2],
+        camera: &Camera,
+        world: [[f64; 4]; 4],
+    ) -> Option<f64> {
         let [width, height] = extent;
-        if width <= 0.0 || height <= 0.0 { return None; }
-        let x = (2.0 * f64::from(point[0]) / f64::from(width) - 1.0) * (f64::from(width) / f64::from(height));
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let x = (2.0 * f64::from(point[0]) / f64::from(width) - 1.0)
+            * (f64::from(width) / f64::from(height));
         let y = 1.0 - 2.0 * f64::from(point[1]) / f64::from(height);
         let direction = if camera.orthographic {
             [0.0, 0.0, 1.0]
@@ -266,7 +345,18 @@ impl MenuButton {
             let tan = (camera.field_of_view_degrees.to_radians() * 0.5).tan();
             normalize3([x * tan, y * tan, 1.0])
         };
-        let origin = transform_point(camera.world_matrix, if camera.orthographic { [x * camera.orthographic_size, y * camera.orthographic_size, 0.0] } else { [0.0; 3] });
+        let origin = transform_point(
+            camera.world_matrix,
+            if camera.orthographic {
+                [
+                    x * camera.orthographic_size,
+                    y * camera.orthographic_size,
+                    0.0,
+                ]
+            } else {
+                [0.0; 3]
+            },
+        );
         let direction = normalize3(transform_vector(camera.world_matrix, direction));
         let inverse = inverse_affine(world)?;
         let local_origin = transform_point(inverse, origin);
@@ -278,15 +368,21 @@ impl MenuButton {
             let min = self.center[axis] - half;
             let max = self.center[axis] + half;
             if local_direction[axis].abs() < 1e-12 {
-                if local_origin[axis] < min || local_origin[axis] > max { return None; }
+                if local_origin[axis] < min || local_origin[axis] > max {
+                    return None;
+                }
                 continue;
             }
             let mut a = (min - local_origin[axis]) / local_direction[axis];
             let mut b = (max - local_origin[axis]) / local_direction[axis];
-            if a > b { std::mem::swap(&mut a, &mut b); }
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
             near = near.max(a);
             far = far.min(b);
-            if near > far { return None; }
+            if near > far {
+                return None;
+            }
         }
         (far >= 0.0).then_some(near.max(0.0))
     }
@@ -306,16 +402,35 @@ fn transform_vector(m: [[f64; 4]; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 fn inverse_affine(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
-    let [a,b,c] = [m[0][0],m[0][1],m[0][2]];
-    let [d,e,f] = [m[1][0],m[1][1],m[1][2]];
-    let [g,h,i] = [m[2][0],m[2][1],m[2][2]];
-    let det = a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
-    if !det.is_finite() || det.abs() < 1e-15 { return None; }
-    let mut out = [[0.0;4];4];
-    out[0] = [(e*i-f*h)/det,(c*h-b*i)/det,(b*f-c*e)/det,0.0];
-    out[1] = [(f*g-d*i)/det,(a*i-c*g)/det,(c*d-a*f)/det,0.0];
-    out[2] = [(d*h-e*g)/det,(b*g-a*h)/det,(a*e-b*d)/det,0.0];
-    for row in 0..3 { out[row][3] = -(out[row][0]*m[0][3] + out[row][1]*m[1][3] + out[row][2]*m[2][3]); }
+    let [a, b, c] = [m[0][0], m[0][1], m[0][2]];
+    let [d, e, f] = [m[1][0], m[1][1], m[1][2]];
+    let [g, h, i] = [m[2][0], m[2][1], m[2][2]];
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det.abs() < 1e-15 {
+        return None;
+    }
+    let mut out = [[0.0; 4]; 4];
+    out[0] = [
+        (e * i - f * h) / det,
+        (c * h - b * i) / det,
+        (b * f - c * e) / det,
+        0.0,
+    ];
+    out[1] = [
+        (f * g - d * i) / det,
+        (a * i - c * g) / det,
+        (c * d - a * f) / det,
+        0.0,
+    ];
+    out[2] = [
+        (d * h - e * g) / det,
+        (b * g - a * h) / det,
+        (a * e - b * d) / det,
+        0.0,
+    ];
+    for row in out.iter_mut().take(3) {
+        row[3] = -(row[0] * m[0][3] + row[1] * m[1][3] + row[2] * m[2][3]);
+    }
     out[3][3] = 1.0;
     Some(out)
 }
@@ -333,8 +448,10 @@ struct ScriptScene {
 
 enum LoadEvent {
     Progress(String),
+    GuidIndex(Arc<GuidIndex>),
     Fraction(String, f32),
     Ready(Phase, Box<LoadedScene>),
+    NavigationFailed(String),
     Failed(String),
 }
 
@@ -465,7 +582,10 @@ fn select_menu_environment(scene: &Scene, graph: &mut SceneGraph) -> Vec<String>
                 doc.file_id
             ));
         }
-        diagnostics.push(format!("MainMenuEnvLogic {}: camera movement and UI fading are unsupported", doc.file_id));
+        diagnostics.push(format!(
+            "MainMenuEnvLogic {}: camera movement and UI fading are unsupported",
+            doc.file_id
+        ));
         if data["camPivots"].is_badvalue() || data["landscapeCamera"].is_badvalue() {
             diagnostics.push(format!(
                 "MainMenuEnvLogic {}: camPivots or landscapeCamera not serialized; camera activation retained",
@@ -490,8 +610,8 @@ impl LoadedScene {
             .ok_or_else(|| format!("{name}: KSP install root not found"))?;
         let path = root.join("Assets/_Scenes").join(name);
         let mut scene = load_stage(proxy, &format!("{name} scene"), || {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             ksp_assets::unity::Scene::from_documents(ksp_assets::unity::parse_as(&text, name)?)
         })
         .map_err(|error| format!("{name}: {error}"))?;
@@ -518,7 +638,8 @@ impl LoadedScene {
             SceneAssets::try_collect(&scene, index, |scene, graph| {
                 if name == "kspsettings.unity"
                     && let Some(screen) = scene.documents().iter().find(|doc| {
-                        doc.class_id == 1 && doc.data["GameObject"]["m_Name"].as_str() == Some("Screen")
+                        doc.class_id == 1
+                            && doc.data["GameObject"]["m_Name"].as_str() == Some("Screen")
                     })
                 {
                     graph.set_active(screen.file_id, true)?;
@@ -526,9 +647,9 @@ impl LoadedScene {
                 if let Some((_, root)) = &recovered {
                     menu = Some(menu::Menu::read(root, scene, graph)?);
                 } else {
-                for diagnostic in select_menu_environment(scene, graph) {
-                    let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
-                }
+                    for diagnostic in select_menu_environment(scene, graph) {
+                        let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
+                    }
                 }
                 Ok(())
             })
@@ -537,8 +658,10 @@ impl LoadedScene {
         let loading = if name == "ksploading.unity" {
             let path = ksp_assets::recovered_loading_data()
                 .ok_or("Loading recovery data missing; set KSP_LOADING_DATA")?;
-            Some(loading::Loading::collect(&path, &assets, &mut canvas)
-                .map_err(|error| format!("Loading recovery: {error}"))?)
+            Some(
+                loading::Loading::collect(&path, &assets, &mut canvas)
+                    .map_err(|error| format!("Loading recovery: {error}"))?,
+            )
         } else {
             None
         };
@@ -596,17 +719,23 @@ impl LoadedScene {
                 ));
             }
         }
-        // Bind real scene scripts before Animation consumes the graph. Failures
-        // surface as progress diagnostics rather than fabricated behaviour.
-        let scripts = match load_stage(proxy, &format!("{name} script binding"), || {
-            bind_scene_scripts(&scene, &graph, index, proxy)
-        }) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                let _ = proxy.send_event(LoadEvent::Progress(format!(
-                    "{name} scripts: {e}"
-                )));
-                None
+        // SettingsScreen.Start depends on Unity prefab instantiation and a
+        // coroutine, neither of which the host implements. Running every KSP
+        // behaviour here only adds seconds before the scene is presented.
+        let scripts = if name == "kspsettings.unity" {
+            let _ = proxy.send_event(LoadEvent::Progress(
+                "kspsettings.unity scripts: deferred; Unity prefab lifecycle is unavailable".into(),
+            ));
+            None
+        } else {
+            match load_stage(proxy, &format!("{name} script binding"), || {
+                bind_scene_scripts(&scene, &graph, index, proxy)
+            }) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = proxy.send_event(LoadEvent::Progress(format!("{name} scripts: {e}")));
+                    None
+                }
             }
         };
         // Merge script-set TMP/text into the canvas so actual text overlays
@@ -614,11 +743,7 @@ impl LoadedScene {
         // MonoBehaviour document id maps to our element id.
         if let Some(ref scripts) = scripts {
             for &(target, ref text) in &scripts.effects.text_sets {
-                if let Some(element) = canvas
-                    .elements
-                    .iter_mut()
-                    .find(|e| e.id == target)
-                {
+                if let Some(element) = canvas.elements.iter_mut().find(|e| e.id == target) {
                     // Keep the existing font/size if it was already text.
                     let (size, font) = match &element.graphic {
                         canvas::Graphic::Text(_, s, f) => (*s, *f),
@@ -638,7 +763,10 @@ impl LoadedScene {
             None
         };
         if !menu_buttons.is_empty() {
-            let _ = proxy.send_event(LoadEvent::Progress(format!("Main menu: {} 3D collider buttons ready", menu_buttons.len())));
+            let _ = proxy.send_event(LoadEvent::Progress(format!(
+                "Main menu: {} 3D collider buttons ready",
+                menu_buttons.len()
+            )));
         }
         if let Some(menu) = &menu {
             let _ = proxy.send_event(LoadEvent::Progress(menu.description()));
@@ -742,6 +870,7 @@ struct App {
     pointer: Option<[f32; 2]>,
     pressed: Option<usize>,
     menu_pressed: Option<usize>,
+    navigation_pending: bool,
     proxy: Option<EventLoopProxy<LoadEvent>>,
     loading_continue: Option<std::sync::mpsc::SyncSender<()>>,
     status_message: Option<String>,
@@ -759,27 +888,63 @@ impl App {
 
     fn menu_hit(&self) -> Option<usize> {
         let scene = self.scene.as_ref()?;
-        if self.phase != Phase::MainMenu { return None; }
+        if self.phase != Phase::MainMenu {
+            return None;
+        }
         let point = self.pointer?;
         let window = self.window.as_ref()?;
         let extent = window.inner_size();
         let extent = [extent.width as f32, extent.height as f32];
-        let camera = scene.cameras.iter().find(|camera| {
-            scene.menu.as_ref().is_some_and(|menu| menu.camera_id() == camera.component_id)
-                && camera.enabled
-                && camera.active_in_hierarchy
-        }).or_else(|| scene.cameras.iter().filter(|camera| camera.enabled && camera.active_in_hierarchy).max_by(|a, b| a.depth.total_cmp(&b.depth)))?;
-        scene.menu_buttons.iter().enumerate().filter_map(|(index, button)| {
-            let active = scene.animation.as_ref().is_none_or(|animation| {
-                animation.graph.nodes.iter().find(|node| node.game_object_id == button.owner)
-                    .is_some_and(|node| node.active_in_hierarchy)
-            });
-            if !active { return None; }
-            let world = scene.animation.as_ref()
-                .and_then(|animation| animation.by_game_object.get(&button.owner).map(|&i| animation.graph.nodes[i].world_matrix))
-                .unwrap_or(button.world_matrix);
-            button.hit(point, extent, camera, world).map(|distance| (distance, index))
-        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, index)| index)
+        let camera = scene
+            .cameras
+            .iter()
+            .find(|camera| {
+                scene
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.camera_id() == camera.component_id)
+                    && camera.enabled
+                    && camera.active_in_hierarchy
+            })
+            .or_else(|| {
+                scene
+                    .cameras
+                    .iter()
+                    .filter(|camera| camera.enabled && camera.active_in_hierarchy)
+                    .max_by(|a, b| a.depth.total_cmp(&b.depth))
+            })?;
+        scene
+            .menu_buttons
+            .iter()
+            .enumerate()
+            .filter_map(|(index, button)| {
+                let active = scene.animation.as_ref().is_none_or(|animation| {
+                    animation
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|node| node.game_object_id == button.owner)
+                        .is_some_and(|node| node.active_in_hierarchy)
+                });
+                if !active {
+                    return None;
+                }
+                let world = scene
+                    .animation
+                    .as_ref()
+                    .and_then(|animation| {
+                        animation
+                            .by_game_object
+                            .get(&button.owner)
+                            .map(|&i| animation.graph.nodes[i].world_matrix)
+                    })
+                    .unwrap_or(button.world_matrix);
+                button
+                    .hit(point, extent, camera, world)
+                    .map(|distance| (distance, index))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, index)| index)
     }
 }
 
@@ -799,10 +964,10 @@ fn build_ui(
         return;
     }
     for (index, element) in scene.canvas.elements.iter().enumerate() {
-        let bounds = scene.loading.as_ref().map_or_else(
-            || element.rect(w, h),
-            |loading| loading.rect(element, w, h),
-        );
+        let bounds = scene
+            .loading
+            .as_ref()
+            .map_or_else(|| element.rect(w, h), |loading| loading.rect(element, w, h));
         match &element.graphic {
             Graphic::Image(i) => {
                 if let Some(&texture) = textures.canvas.get(*i) {
@@ -848,12 +1013,9 @@ fn build_ui(
                     }
                     // Re-upload the atlas now that new glyphs are in it.
                     let pixels = font.pixels.borrow();
-                    if let Err(e) = renderer.update_texture(
-                        texture,
-                        pixels.width,
-                        pixels.height,
-                        &pixels.rgba,
-                    ) {
+                    if let Err(e) =
+                        renderer.update_texture(texture, pixels.width, pixels.height, &pixels.rgba)
+                    {
                         eprintln!("font atlas upload failed: {e}");
                     }
                     drop(pixels);
@@ -868,24 +1030,62 @@ fn build_ui(
                     );
                 }
             }
-            Graphic::Button { .. } => hits.push((bounds, index)),
+            Graphic::Button { label, .. } => {
+                hits.push((bounds, index));
+                if bounds.width > 0.0
+                    && bounds.height > 0.0
+                    && !label.is_empty()
+                    && let Some(font) = scene.canvas.fonts.first()
+                {
+                    for c in label.chars() {
+                        font.slot(c);
+                    }
+                    if let Some(&texture) = textures.fonts.first() {
+                        let pixels = font.pixels.borrow();
+                        let _ = renderer.update_texture(
+                            texture,
+                            pixels.width,
+                            pixels.height,
+                            &pixels.rgba,
+                        );
+                        drop(pixels);
+                        font.text(images, texture, bounds, label);
+                    }
+                }
+            }
         }
     }
     // One-shot diagnostic: how many images did we actually push?
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if !scene.canvas.elements.is_empty() {
-            eprintln!("build_ui: {} elements -> {} images, {} hits", scene.canvas.elements.len(), images.len(), hits.len());
+            eprintln!(
+                "build_ui: {} elements -> {} images, {} hits",
+                scene.canvas.elements.len(),
+                images.len(),
+                hits.len()
+            );
             // Debug layout: print parent_chain of first 3 elements.
             for (i, el) in scene.canvas.elements.iter().take(3).enumerate() {
-                eprintln!("  element {i} (id {}): {} parents", el.id, el.parent_chain.len());
+                eprintln!(
+                    "  element {i} (id {}): {} parents",
+                    el.id,
+                    el.parent_chain.len()
+                );
                 for (j, layout) in el.parent_chain.iter().enumerate() {
-                    eprintln!("    [{j}] anchor=({},{})→({},{}) pos=({},{}) size=({},{}) pivot=({},{})",
-                        layout.anchor_min[0], layout.anchor_min[1],
-                        layout.anchor_max[0], layout.anchor_max[1],
-                        layout.anchored_position[0], layout.anchored_position[1],
-                        layout.size_delta[0], layout.size_delta[1],
-                        layout.pivot[0], layout.pivot[1]);
+                    eprintln!(
+                        "    [{j}] anchor=({},{})→({},{}) pos=({},{}) size=({},{}) pivot=({},{})",
+                        layout.anchor_min[0],
+                        layout.anchor_min[1],
+                        layout.anchor_max[0],
+                        layout.anchor_max[1],
+                        layout.anchored_position[0],
+                        layout.anchored_position[1],
+                        layout.size_delta[0],
+                        layout.size_delta[1],
+                        layout.pivot[0],
+                        layout.pivot[1]
+                    );
                 }
             }
         }
@@ -911,8 +1111,12 @@ impl UiTextures {
                 .iter()
                 .map(|font| canvas::upload(renderer, &font.pixels.borrow()))
                 .collect::<Result<_, _>>()?,
-            canvas_dimensions: scene.canvas.textures.iter()
-                .map(|texture| [texture.width, texture.height]).collect(),
+            canvas_dimensions: scene
+                .canvas
+                .textures
+                .iter()
+                .map(|texture| [texture.width, texture.height])
+                .collect(),
             canvas: scene
                 .canvas
                 .textures
@@ -925,18 +1129,32 @@ impl UiTextures {
 
 impl App {
     fn return_to_menu(&mut self) {
-        if !matches!(self.phase, Phase::Settings | Phase::Credits) { return; }
-        let Some(proxy) = self.proxy.clone() else { return };
+        if !matches!(self.phase, Phase::Settings | Phase::Credits) || self.navigation_pending {
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else {
+            return;
+        };
+        self.navigation_pending = true;
         let load_proxy = proxy.clone();
+        let index = GUID_INDEX.get().cloned();
         std::thread::spawn(move || {
             let result = (|| -> Result<LoadedScene, String> {
                 let root = ksp_assets::install_root().ok_or("KSP install root not found")?;
-                let index = GuidIndex::scan(root.join("Assets")).map_err(|error| error.to_string())?;
-                LoadedScene::load(root.as_path(), "kspMainMenu.unity", &index, &load_proxy).map_err(|error| error.to_string())
+                let index = index.ok_or("GUID index is not ready")?;
+                LoadedScene::load(root.as_path(), "kspMainMenu.unity", &index, &load_proxy)
+                    .map_err(|error| error.to_string())
             })();
             match result {
-                Ok(scene) => { let _ = load_proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(scene))); }
-                Err(error) => { let _ = load_proxy.send_event(LoadEvent::Progress(format!("Main menu unavailable: {error}"))); }
+                Ok(scene) => {
+                    let _ =
+                        load_proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(scene)));
+                }
+                Err(error) => {
+                    let _ = load_proxy.send_event(LoadEvent::NavigationFailed(format!(
+                        "Main menu unavailable: {error}"
+                    )));
+                }
             }
         });
     }
@@ -955,14 +1173,13 @@ impl ApplicationHandler<LoadEvent> for App {
         let attributes = Window::default_attributes()
             .with_title(WINDOW_TITLE)
             .with_window_icon(load_window_icon());
-        let window =
-            match event_loop.create_window(attributes) {
-                Ok(window) => Arc::new(window),
-                Err(error) => {
-                    self.fail(event_loop, format!("Window creation failed: {error}"));
-                    return;
-                }
-            };
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.fail(event_loop, format!("Window creation failed: {error}"));
+                return;
+            }
+        };
         match WindowDevice::new(Arc::clone(&window)) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(error) => {
@@ -987,7 +1204,14 @@ impl ApplicationHandler<LoadEvent> for App {
                         let extent = renderer.extent();
                         let mut images = std::mem::take(&mut self.images);
                         let mut hits = std::mem::take(&mut self.hits);
-                        build_ui(renderer, scene, [extent.width as f32, extent.height as f32], &self.ui_textures, &mut images, &mut hits);
+                        build_ui(
+                            renderer,
+                            scene,
+                            [extent.width as f32, extent.height as f32],
+                            &self.ui_textures,
+                            &mut images,
+                            &mut hits,
+                        );
                         self.images = images;
                         self.hits = hits;
                         if let Some(window) = &self.window {
@@ -997,6 +1221,14 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             LoadEvent::Ready(phase, scene) => self.pending.push_back((phase, *scene)),
+            LoadEvent::GuidIndex(index) => {
+                let _ = GUID_INDEX.set(index);
+            }
+            LoadEvent::NavigationFailed(message) => {
+                self.navigation_pending = false;
+                self.status_message = Some(message.clone());
+                eprintln!("{message}");
+            }
             LoadEvent::Failed(error) => {
                 self.fail(event_loop, format!("Loading failed: {error}"));
             }
@@ -1024,10 +1256,11 @@ impl ApplicationHandler<LoadEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) => {
-                self.return_to_menu();
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) => {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+            {
                 self.return_to_menu();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1045,7 +1278,11 @@ impl ApplicationHandler<LoadEvent> for App {
                 let hit = self.hit();
                 if state.is_pressed() {
                     self.menu_pressed = self.menu_hit();
-                    self.pressed = if self.menu_pressed.is_none() { self.hit() } else { None };
+                    self.pressed = if self.menu_pressed.is_none() {
+                        self.hit()
+                    } else {
+                        None
+                    };
                 } else if let Some(index) = self.menu_pressed.take()
                     && self.menu_hit() == Some(index)
                     && let Some(scene) = &mut self.scene
@@ -1053,34 +1290,63 @@ impl ApplicationHandler<LoadEvent> for App {
                 {
                     match button.name.as_str() {
                         "Settings" | "Credits" => {
-                            if let Some(proxy) = self.proxy.clone() {
+                            if !self.navigation_pending
+                                && let Some(proxy) = self.proxy.clone()
+                            {
+                                self.navigation_pending = true;
                                 let (scene_name, phase) = if button.name == "Settings" {
                                     ("kspsettings.unity", Phase::Settings)
                                 } else {
                                     ("kspcredits.unity", Phase::Credits)
                                 };
                                 let button_name = button.name.clone();
-                                let _ = proxy.send_event(LoadEvent::Progress(format!("Main menu: loading {button_name}")));
+                                let _ = proxy.send_event(LoadEvent::Progress(format!(
+                                    "Main menu: loading {button_name}"
+                                )));
                                 let load_proxy = proxy.clone();
+                                let index = GUID_INDEX.get().cloned();
                                 std::thread::spawn(move || {
                                     let result = (|| -> Result<LoadedScene, String> {
-                                        let root = ksp_assets::install_root().ok_or("KSP install root not found")?;
-                                        let index = GuidIndex::scan(root.join("Assets")).map_err(|e| e.to_string())?;
-                                        LoadedScene::load(root.as_path(), scene_name, &index, &load_proxy).map_err(|e| e.to_string())
+                                        let root = ksp_assets::install_root()
+                                            .ok_or("KSP install root not found")?;
+                                        let index = index.ok_or("GUID index is not ready")?;
+                                        LoadedScene::load(
+                                            root.as_path(),
+                                            scene_name,
+                                            &index,
+                                            &load_proxy,
+                                        )
+                                        .map_err(|e| e.to_string())
                                     })();
                                     match result {
-                                        Ok(scene) => { let _ = load_proxy.send_event(LoadEvent::Ready(phase, Box::new(scene))); }
-                                        Err(error) => { let _ = load_proxy.send_event(LoadEvent::Progress(format!("{button_name} unavailable: {error}"))); }
+                                        Ok(scene) => {
+                                            let _ = load_proxy.send_event(LoadEvent::Ready(
+                                                phase,
+                                                Box::new(scene),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            let _ =
+                                                load_proxy.send_event(LoadEvent::NavigationFailed(
+                                                    format!("{button_name} unavailable: {error}"),
+                                                ));
+                                        }
                                     }
                                 });
                             }
                         }
                         "Back" | "Start Game" => {
                             let to_game_modes = button.name == "Start Game";
-                            if let Some(menu) = &mut scene.menu { menu.go_to_stage(usize::from(to_game_modes)); }
-                            let root_for = |names: &[&str]| scene.menu_buttons.iter()
-                                .find(|candidate| names.contains(&candidate.name.as_str()))
-                                .map(|candidate| candidate.root);
+                            if let Some(menu) = &mut scene.menu {
+                                menu.go_to_stage(usize::from(to_game_modes));
+                            }
+                            let root_for = |names: &[&str]| {
+                                scene
+                                    .menu_buttons
+                                    .iter()
+                                    .find(|candidate| names.contains(&candidate.name.as_str()))
+                                    .map(|candidate| candidate.root)
+                            };
                             if let (Some(animation), Some(stage_one), Some(stage_two)) = (
                                 &mut scene.animation,
                                 root_for(&["Start Game", "Settings", "Credits"]),
@@ -1091,18 +1357,24 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                         "New Game" | "Continue Game" => {
-                            self.status_message = Some(format!("{} is unavailable: save selection and game creation are not implemented yet.", button.name));
+                            self.status_message = Some(format!(
+                                "{} is unavailable: save selection and game creation are not implemented yet.",
+                                button.name
+                            ));
                         }
                         other => {
-                            self.status_message = Some(format!("{other} is unavailable in this client build."));
-                            eprintln!("Main menu: {other} clicked; this game flow is not implemented");
+                            self.status_message =
+                                Some(format!("{other} is unavailable in this client build."));
+                            eprintln!(
+                                "Main menu: {other} clicked; this game flow is not implemented"
+                            );
                         }
                     }
                 } else if let Some(index) = self.pressed.take()
                     && hit == Some(index)
                     && let Some(scene) = &self.scene
                     && let Some(element) = scene.canvas.elements.get(index)
-                    && let canvas::Graphic::Button { target, method } = &element.graphic
+                    && let canvas::Graphic::Button { target, method, .. } = &element.graphic
                 {
                     eprintln!(
                         "Canvas Button {} clicked: unsupported callback (target={target:?}, method={method:?})",
@@ -1121,7 +1393,10 @@ impl ApplicationHandler<LoadEvent> for App {
                 {
                     if let Some(menu) = &mut scene.menu {
                         let now = Instant::now();
-                        let elapsed = scene.animation.as_ref().and_then(|a| a.last)
+                        let elapsed = scene
+                            .animation
+                            .as_ref()
+                            .and_then(|a| a.last)
                             .map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f64());
                         menu.advance(elapsed, &mut scene.cameras);
                     }
@@ -1138,7 +1413,11 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                         for camera in &mut scene.cameras {
-                            if scene.menu.as_ref().is_some_and(|menu| menu.camera_id() == camera.component_id) {
+                            if scene
+                                .menu
+                                .as_ref()
+                                .is_some_and(|menu| menu.camera_id() == camera.component_id)
+                            {
                                 continue;
                             }
                             if let Some(index) = animation.by_transform.get(&camera.transform_id) {
@@ -1193,10 +1472,15 @@ impl ApplicationHandler<LoadEvent> for App {
                             // Opaque first (unsorted), then sorted transparent.
                             for object in self.objects.iter().filter(|o| !o.transparent) {
                                 let active = scene.animation.as_ref().is_none_or(|animation| {
-                                    animation.graph.nodes.iter().find(|node| node.game_object_id == object.owner)
+                                    animation
+                                        .graph
+                                        .nodes
+                                        .iter()
+                                        .find(|node| node.game_object_id == object.owner)
                                         .is_none_or(|node| node.active_in_hierarchy)
                                 });
-                                if active && camera.culling_mask & (1_u32 << object.layer) != 0
+                                if active
+                                    && camera.culling_mask & (1_u32 << object.layer) != 0
                                     && let Some(mvp) = camera::model_view_projection(
                                         camera,
                                         object.world_matrix,
@@ -1212,10 +1496,15 @@ impl ApplicationHandler<LoadEvent> for App {
                             for &index in &self.order {
                                 let object = &self.objects[index];
                                 let active = scene.animation.as_ref().is_none_or(|animation| {
-                                    animation.graph.nodes.iter().find(|node| node.game_object_id == object.owner)
+                                    animation
+                                        .graph
+                                        .nodes
+                                        .iter()
+                                        .find(|node| node.game_object_id == object.owner)
                                         .is_none_or(|node| node.active_in_hierarchy)
                                 });
-                                if active && camera.culling_mask & (1_u32 << object.layer) != 0
+                                if active
+                                    && camera.culling_mask & (1_u32 << object.layer) != 0
                                     && let Some(mvp) = camera::model_view_projection(
                                         camera,
                                         object.world_matrix,
@@ -1339,21 +1628,15 @@ impl ApplicationHandler<LoadEvent> for App {
                     }
                 };
                 self.next_objects.push(RenderObject {
-                        node_index: scene
-                            .animation
-                            .as_ref()
-                            .and_then(|animation| {
-                                animation
-                                    .by_game_object
-                                    .get(&draw.game_object_id)
-                                    .copied()
-                            }),
-                        owner: draw.game_object_id,
-                        handle,
-                        world_matrix: draw.world_matrix,
-                        layer: draw.layer,
-                        transparent: draw.transparent,
-                    });
+                    node_index: scene.animation.as_ref().and_then(|animation| {
+                        animation.by_game_object.get(&draw.game_object_id).copied()
+                    }),
+                    owner: draw.game_object_id,
+                    handle,
+                    world_matrix: draw.world_matrix,
+                    layer: draw.layer,
+                    transparent: draw.transparent,
+                });
                 *index += 1;
             } else if self.scene.is_none() || self.scene_presented {
                 let (phase, mut scene, _) = self.upload.take().unwrap();
@@ -1394,6 +1677,7 @@ impl ApplicationHandler<LoadEvent> for App {
                     .collect();
                 self.order = Vec::with_capacity(self.objects.len());
                 self.phase = phase;
+                self.navigation_pending = false;
                 self.status_message = None;
                 if let Some(loading) = &mut scene.loading {
                     loading.update_progress(self.loading_title.clone(), self.loading_fraction);
@@ -1410,18 +1694,20 @@ impl ApplicationHandler<LoadEvent> for App {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // `fn main` is the binary entry point; tests follow it in file order.
 mod tests {
+    #[allow(unused_imports)]
+    use super::runtime::ScriptRuntime;
     use super::{select_menu_environment, stage};
     use ksp_assets::{
         scene_graph::SceneGraph,
         unity::{self, Scene},
     };
     use rustydotnet::values::Value;
-    #[allow(unused_imports)]
-    use super::runtime::ScriptRuntime;
 
     #[test]
     fn debug_ksploading_canvas_drops() {
-        let Some(root) = ksp_assets::install_root() else { return };
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
         let index = ksp_assets::guid::GuidIndex::scan(root.join("Assets")).unwrap();
         for scene_name in ["ksploading", "kspMainMenu"] {
             let path = root
@@ -1438,20 +1724,26 @@ mod tests {
             for c in &assets.ui.components {
                 let name = c.raw["GameObject"]["m_Name"].as_str().unwrap_or("?");
                 match c.kind {
-                    ksp_assets::ui::ComponentKind::Image | ksp_assets::ui::ComponentKind::RawImage => {
+                    ksp_assets::ui::ComponentKind::Image
+                    | ksp_assets::ui::ComponentKind::RawImage => {
                         let sg = c.raw["MonoBehaviour"]["m_Sprite"]["guid"].as_str();
                         let tg = c.raw["MonoBehaviour"]["m_Texture"]["guid"].as_str();
                         if sg.is_none() && tg.is_none() {
                             img_drop += 1;
                         } else {
                             img_keep += 1;
-                            eprintln!("  {scene_name} id={} name={name} sprite={sg:?} tex={tg:?}", c.file_id);
+                            eprintln!(
+                                "  {scene_name} id={} name={name} sprite={sg:?} tex={tg:?}",
+                                c.file_id
+                            );
                         }
                     }
                     _ => {}
                 }
             }
-            eprintln!("{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}");
+            eprintln!(
+                "{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}"
+            );
         }
     }
 
@@ -1462,7 +1754,9 @@ mod tests {
 
     #[test]
     fn original_rotato_fixed_step_and_hierarchy() {
-        let Some(root) = ksp_assets::install_root() else { return };
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
         let Ok(input) = std::fs::read_to_string(&path) else {
             return;
@@ -1508,7 +1802,9 @@ mod tests {
 
     #[test]
     fn stripped_bindings_recover_the_unique_animated_environment() {
-        let Some(root) = ksp_assets::install_root() else { return };
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
         let Ok(input) = std::fs::read_to_string(&path) else {
             return;
@@ -1541,7 +1837,10 @@ mod tests {
             .map(|camera| camera.component_id)
             .collect::<Vec<_>>();
         assert!(active.contains(&1786));
-        assert!(!active.contains(&1785), "stage 2 camera must remain inactive");
+        assert!(
+            !active.contains(&1785),
+            "stage 2 camera must remain inactive"
+        );
         assert_eq!(
             cameras
                 .iter()
@@ -1558,7 +1857,9 @@ mod tests {
 
     #[test]
     fn serialized_starting_area_is_used_without_name_matching() {
-        let Some(root) = ksp_assets::install_root() else { return };
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
         let Ok(input) = std::fs::read_to_string(&path) else {
             return;
@@ -1620,12 +1921,14 @@ mod tests {
     fn dump_loading_screen_awake() {
         use rustydotnet::assembly::Assembly;
         use rustydotnet::il::{MethodBody, Operand};
-        use rustydotnet::md_tables::{token_rid, token_table, TableId};
+        use rustydotnet::md_tables::{TableId, token_rid, token_table};
 
         let dll = crate::ksp_install::managed_assembly();
         let Ok(dll) = dll else { return };
         let name = dll.to_string_lossy().into_owned();
-        let Ok(data) = std::fs::read(&dll) else { return };
+        let Ok(data) = std::fs::read(&dll) else {
+            return;
+        };
         let asm = Assembly::load_bytes(data, &name).unwrap();
         let td = asm.find_typedef_by_fullname("LoadingScreen").unwrap();
         let target = std::env::var("DUMP_METHOD").unwrap_or_else(|_| "Awake".into());
@@ -1672,7 +1975,10 @@ mod tests {
                 Operand::Token(t) => format!("  ; {}", describe(t)),
                 _ => String::new(),
             };
-            println!("IL_{:04X}: {:?} {:?}{}", ins.offset, ins.op, ins.operand, extra);
+            println!(
+                "IL_{:04X}: {:?} {:?}{}",
+                ins.offset, ins.op, ins.operand, extra
+            );
         }
     }
 
@@ -1753,7 +2059,12 @@ mod tests {
         }
         assert!(rt.set_field(&this, "scrollBar", bar).unwrap());
         // Confirm the injections actually landed (non-null) before running.
-        for field in ["tipsText", "scrollBar", "scrollBarText", "scrollBarTextMasked"] {
+        for field in [
+            "tipsText",
+            "scrollBar",
+            "scrollBarText",
+            "scrollBarTextMasked",
+        ] {
             assert_eq!(
                 rt.field_is_null(&this, field).unwrap(),
                 Some(false),
@@ -1836,10 +2147,24 @@ mod tests {
         let _ = rt.set_field(&this, "m_fontSize", rustydotnet::values::Value::R4(36.0));
         // Resolve the failing getters so the trace names them instead of rids.
         for rid in [100690917u32, 100690922, 100690923] {
-            println!("method 0x{rid:08X} = {}", rt.method_name_by_rid(rid & 0x00FF_FFFF));
+            println!(
+                "method 0x{rid:08X} = {}",
+                rt.method_name_by_rid(rid & 0x00FF_FFFF)
+            );
         }
-        for rid in [67130926u32, 67130931, 67130936, 67130937, 67131143, 67131145, 67131189] {
-            println!("field  0x{rid:08X} = {}", rt.field_info_by_rid(rid & 0x00FF_FFFF));
+        for rid in [
+            67130926u32,
+            67130931,
+            67130936,
+            67130937,
+            67131143,
+            67131145,
+            67131189,
+        ] {
+            println!(
+                "field  0x{rid:08X} = {}",
+                rt.field_info_by_rid(rid & 0x00FF_FFFF)
+            );
         }
         // Read back what slots the object currently holds, to catch a
         // slot-mismatch between Stfld/Ldfld on m_fontSize.
@@ -1876,10 +2201,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let root = root_path.join("Assets");
                 let root = root.as_path();
-                let index = load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?;
+                let index = Arc::new(load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?);
+                let _ = proxy.send_event(LoadEvent::GuidIndex(Arc::clone(&index)));
                 let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
                 let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
-                loading_continue.recv().map_err(|_| "loading screen stopped before first frame")?;
+                loading_continue
+                    .recv()
+                    .map_err(|_| "loading screen stopped before first frame")?;
                 let _ = proxy.send_event(LoadEvent::Fraction("Loading".into(), 0.0));
                 let _ = proxy.send_event(LoadEvent::Progress(
                     "Discovering PNG files for launcher cache".into(),
@@ -1889,7 +2217,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .join("textures");
                 let report = ksp_launcher::cache_pngs(root, &cache, |progress| {
                     let _ = proxy.send_event(LoadEvent::Fraction(
-                        format!("Loading textures ({}/{})", progress.completed, progress.total),
+                        format!(
+                            "Loading textures ({}/{})",
+                            progress.completed, progress.total
+                        ),
                         if progress.total == 0 {
                             1.0
                         } else {
@@ -1942,7 +2273,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 7: no busy-loop. `about_to_wait` already calls `request_redraw()` every
     // pass, so the window keeps repainting while the loop stays in the default
     // `ControlFlow::Wait` — the CPU idles between frames instead of spinning.
-    let mut app = App { proxy: Some(app_proxy), loading_continue: Some(loading_ready), ..App::default() };
+    let mut app = App {
+        proxy: Some(app_proxy),
+        loading_continue: Some(loading_ready),
+        ..App::default()
+    };
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.failure {
         return Err(error.into());

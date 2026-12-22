@@ -23,10 +23,7 @@ pub enum Event {
         method_rid: u32,
     },
     /// A managed exception propagated out of the entry point.
-    Exception {
-        type_name: String,
-        message: String,
-    },
+    Exception { type_name: String, message: String },
     /// Execution finished.
     Exit { code: i32 },
     /// Engine-level error (malformed/unsupported/runtime).

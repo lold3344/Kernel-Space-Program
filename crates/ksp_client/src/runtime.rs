@@ -23,10 +23,10 @@ pub struct ScriptRuntime {
     host: Rc<RefCell<UnityHost>>,
 }
 
-// Методы ниже — публичный API интерпретатора (загрузка, поля, сообщения Unity,
-// трейс). Часть из них пока не вызвана из продакшн-кода: они нужны следующим
-// этапам (Start/Update, инъекция строк, дельта-время). Одна пометка на блок вместо
-// 20 разрозненных `#[allow(dead_code)]`, чтобы было видно — это сознательный API.
+// The methods below form the interpreter API for loading, fields, Unity
+// messages, and tracing. Some are not used by production code yet; later
+// lifecycle steps will consume them. One block-level allowance keeps this
+// intentional API visible without scattering individual dead-code attributes.
 #[allow(dead_code)]
 impl ScriptRuntime {
     /// Load `Assembly-CSharp.dll` and install the Unity host hook.
@@ -37,7 +37,11 @@ impl ScriptRuntime {
 
     /// Same as [`ScriptRuntime::load`] but with CIL trace enabled (for
     /// diagnosing an unexpected interpreter error in a test).
-    pub fn load_with_trace(assembly_path: &Path, app_root: String, trace: bool) -> Result<Self, String> {
+    pub fn load_with_trace(
+        assembly_path: &Path,
+        app_root: String,
+        trace: bool,
+    ) -> Result<Self, String> {
         let data = std::fs::read(assembly_path)
             .map_err(|e| format!("cannot read {}: {e}", assembly_path.display()))?;
         let asm = Assembly::load_bytes(data, &assembly_path.to_string_lossy())
@@ -149,10 +153,7 @@ impl ScriptRuntime {
     /// Field names of a live instance, for diagnostics (field layout check).
     pub fn debug_field_names(&mut self, this: &Value) -> Vec<String> {
         match this {
-            Value::Ref(r) => self
-                .vm
-                .instance_field_names(*r)
-                .unwrap_or_default(),
+            Value::Ref(r) => self.vm.instance_field_names(*r).unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -186,7 +187,9 @@ impl ScriptRuntime {
                     .map(|t| format!(" => {t}"))
                     .unwrap_or_default();
                 let mname = self.method_name_by_rid(*method_rid);
-                eprintln!("  [{mname}] IL_{il_offset:04X}: {op} {operand} depth={stack_depth}{top}");
+                eprintln!(
+                    "  [{mname}] IL_{il_offset:04X}: {op} {operand} depth={stack_depth}{top}"
+                );
             }
         }
     }
@@ -293,7 +296,12 @@ impl ScriptRuntime {
     /// Invoke a parameterless Unity message (`Awake`, `Start`, `OnEnable`,
     /// `Update`) on a live behaviour instance. Returns `Ok(false)` when the
     /// type simply does not define that message.
-    pub fn invoke_message(&mut self, type_fullname: &str, this: &Value, message: &str) -> Result<bool, String> {
+    pub fn invoke_message(
+        &mut self,
+        type_fullname: &str,
+        this: &Value,
+        message: &str,
+    ) -> Result<bool, String> {
         let method = self
             .vm
             .find_method_by_name(type_fullname, message)
@@ -310,7 +318,8 @@ impl ScriptRuntime {
             self.vm.opts.trace = true;
             self.vm.events.events.clear();
         }
-        let result = self.vm
+        let result = self
+            .vm
             .invoke(rid, vec![this.clone()])
             .map_err(|e| format!("invoke {type_fullname}::{message}: {e}"));
         if trace_this {
@@ -355,7 +364,10 @@ impl ScriptRuntime {
     /// the all-Awake-then-all-OnEnable split matches the documented scene
     /// load sequence closely enough for the behaviours we run, and keeps the
     /// failure surface of one phase out of the other.)
-    pub fn run_awake(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
+    pub fn run_awake(
+        &mut self,
+        behaviours: &[(i64, std::rc::Rc<str>, Value)],
+    ) -> Result<(), String> {
         self.dispatch_message(behaviours, "Awake")?;
         self.dispatch_message(behaviours, "OnEnable")?;
         Ok(())
@@ -363,13 +375,19 @@ impl ScriptRuntime {
 
     /// Unity load order, phase two: `Start` on every behaviour, called after
     /// all `Awake`/`OnEnable` complete.
-    pub fn run_start(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
+    pub fn run_start(
+        &mut self,
+        behaviours: &[(i64, std::rc::Rc<str>, Value)],
+    ) -> Result<(), String> {
         self.dispatch_message(behaviours, "Start")?;
         Ok(())
     }
 
     /// Per-frame Unity message. The caller sets `delta_time` first.
-    pub fn run_update(&mut self, behaviours: &[(i64, std::rc::Rc<str>, Value)]) -> Result<(), String> {
+    pub fn run_update(
+        &mut self,
+        behaviours: &[(i64, std::rc::Rc<str>, Value)],
+    ) -> Result<(), String> {
         self.dispatch_message(behaviours, "Update")?;
         Ok(())
     }
@@ -413,7 +431,11 @@ impl ScriptRuntime {
 
     /// Read a field's current value is not exposed; this reports whether a
     /// field exists and is currently null (pre-injection state).
-    pub fn field_is_null(&mut self, this: &Value, field_name: &str) -> Result<Option<bool>, String> {
+    pub fn field_is_null(
+        &mut self,
+        this: &Value,
+        field_name: &str,
+    ) -> Result<Option<bool>, String> {
         let obj = match this {
             Value::Ref(r) => *r,
             _ => return Ok(None),

@@ -1,31 +1,19 @@
 # Kernel Space Program
 
-A Rust client that loads Kerbal Space Program scene data from an installed copy of KSP. The current vertical slice renders the original main-menu scene and loading screen, with recovered Unity UI/TMP data supplied through external sidecars.
+Kernel Space Program is an open-source game project written in Rust. It brings Kerbal Space Program's familiar world and presentation into a standalone client, using the original game's scenes and assets.
 
-## Requirements
+The project currently includes the loading screen and main menu. Core gameplay such as building a rocket, launching, and flying is still being developed, so the current build is not a complete game yet.
 
-- Rust stable and Cargo
-- A local KSP installation; set `KSP_DIR` if it is not in a detected Steam library
-- Recovered menu and loading sidecars outside this repository; set `KSP_MENU_DATA` and `KSP_LOADING_DATA` when they are not at their default locations
+## Downloads
 
-Game assemblies, assets, and recovered exports are not part of this repository.
+Ready-to-play compiled builds are published on this GitHub repository's **[Releases](https://github.com/lold3344/Kernel-Space-Program/releases)** page. The repository itself contains the source code; compiled game builds are distributed through Releases only.
 
-## Run
+## Source code
 
-```powershell
-cargo run --release -p ksp_client
-```
+The source code is public and available in this repository. The project is written in Rust and uses Cargo. Running the client from source requires a compatible local Kerbal Space Program installation.
 
-The client presents the recovered loading UI while preparing `kspMainMenu.unity`, then presents the menu. The loading UI uses KSP scene layout, splash images, and TMP components. Its progress percentage and label are driven by launcher texture-cache progress. Main-menu actions and the VAB-to-orbit gameplay flow are not complete.
+## Project status
 
-## Checks
+The loading screen and main menu use original Kerbal Space Program scene content. Menu navigation is being connected to the game's original screens. Rocket construction, launch, flight, and orbital gameplay are not available yet.
 
-```powershell
-cargo check --workspace
-cargo clippy --workspace -- -D warnings
-cargo test --workspace
-```
-
-Some asset tests inspect files in the locally installed KSP copy and can fail when that installation differs from the recovered scene data. In the current environment, 2 such `ksp_assets` tests fail: one expects a different mesh name, and one expects a material link not present in the installed scene.
-
-See [TODO.md](TODO.md) for implementation status and [SCENES.md](SCENES.md) for recovered scene structure.
+Kernel Space Program is an independent project and is not affiliated with or endorsed by the creators or publishers of Kerbal Space Program.

@@ -1,7 +1,9 @@
+pub mod animation;
 pub mod asset_parser;
 pub mod config;
 pub mod flight_scene;
 pub mod guid;
+pub mod legacy_text_mesh;
 pub mod material;
 pub mod mesh;
 pub mod prefab;
@@ -11,10 +13,10 @@ pub mod texture;
 pub mod ui;
 pub mod unity;
 
-/// Корень ассетов KSP для тестов, читающих реальные файлы. Берётся из
-/// `KSP_DIR`; при отсутствии — из стандартного AssetRipper-экспорта. Возвращает
-/// `Some` только если каталог существует; `None` сообщает тесту, что реальных
-/// данных нет на этой машине (тест помечается `ignored`, а не падает молча).
+/// KSP asset root for tests that read real files. Uses `KSP_DIR`, falling back
+/// to the standard AssetRipper export. Returns `Some` only when the directory
+/// exists; `None` tells the test that game data is unavailable on this machine
+/// so it can be ignored instead of failing silently.
 pub fn install_root() -> Option<std::path::PathBuf> {
     let root = std::env::var("KSP_DIR")
         .map(std::path::PathBuf::from)

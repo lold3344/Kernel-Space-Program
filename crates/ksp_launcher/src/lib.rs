@@ -3,7 +3,7 @@
 pub mod mesh_cache;
 pub mod scene_cache;
 
-use ksp_assets::texture::{decode_png, Texture};
+use ksp_assets::texture::{Texture, decode_png};
 use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};

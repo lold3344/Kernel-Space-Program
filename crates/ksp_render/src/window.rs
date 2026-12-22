@@ -2,18 +2,18 @@
 
 use crate::overlay::{Overlay, OverlayRect};
 use crate::scene::{Scene, Vertex};
-use ash::{vk, Entry};
+use ash::{Entry, vk};
+use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
-use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     error::Error,
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
     },
 };
 use winit::window::Window;
@@ -520,11 +520,13 @@ impl WindowDevice {
             .filter(|e| e.gpu.is_some())
             .ok_or(WindowError::InvalidScene)?;
         unsafe {
-            entry
-                .gpu
-                .as_mut()
-                .expect("checked above")
-                .update_texture(self.queue, self.queue_family_index, width, height, rgba)
+            entry.gpu.as_mut().expect("checked above").update_texture(
+                self.queue,
+                self.queue_family_index,
+                width,
+                height,
+                rgba,
+            )
         }
         .map_err(WindowError::Scene)
     }
@@ -587,8 +589,8 @@ impl WindowDevice {
     fn recreate(&mut self) -> Result<(), WindowError> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
-            // Минимизация: не трогаем старые ресурсы; на валидном размере они
-            // пересоздадутся. needs_resize остаётся true.
+            // On minimisation, retain the existing resources; recreate them
+            // once the window has a valid size. Keep needs_resize set.
             return Ok(());
         }
         let caps = unsafe {
@@ -815,8 +817,8 @@ impl WindowDevice {
         // the same format, so on that path we reuse the render pass and only
         // recreate the extent-dependent depth target and framebuffers. This stops window
         // resizing from stalling on full scene re-upload.
-        let format_changed = self.render_pass_format != chosen.format
-            || self.render_pass == vk::RenderPass::null();
+        let format_changed =
+            self.render_pass_format != chosen.format || self.render_pass == vk::RenderPass::null();
         if format_changed {
             if self.render_pass != vk::RenderPass::null() {
                 unsafe { self.device.destroy_render_pass(self.render_pass, None) };
@@ -945,8 +947,8 @@ impl WindowDevice {
             self.unusable = true;
             return Err(e);
         }
-        // Если окно всё ещё не может дать валидный swapchain (минимизация/
-        // немедленный resize), безопасно пропустить этот кадр, не падая на
+        // If the window still cannot provide a valid swapchain (minimised or
+        // immediately resized), skip this frame safely instead of failing on
         // swapchain/overlay.
         if self.needs_resize || self.overlay.is_none() {
             return Ok(FrameStatus::Skipped);
@@ -1070,11 +1072,8 @@ impl WindowDevice {
                         &[],
                     );
                     if count != 0 {
-                        self.device.cmd_clear_attachments(
-                            command,
-                            &attachments[..count],
-                            &[rect],
-                        );
+                        self.device
+                            .cmd_clear_attachments(command, &attachments[..count], &[rect]);
                     }
                     self.device.cmd_pipeline_barrier(
                         command,

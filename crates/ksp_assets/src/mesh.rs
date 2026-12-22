@@ -303,7 +303,9 @@ mod tests {
 
     #[test]
     fn real_mixed_format_meshes_when_available() {
-        let Some(root) = crate::install_root() else { return };
+        let Some(root) = crate::install_root() else {
+            return;
+        };
         let root = root.join("Assets/Mesh");
         for name in [
             "arm_r_pivotA01_7.asset",
@@ -322,7 +324,9 @@ mod tests {
 
     #[test]
     fn real_mesh_when_available() {
-        let Some(root) = crate::install_root() else { return };
+        let Some(root) = crate::install_root() else {
+            return;
+        };
         let path = root.join("Assets/Mesh/GeoSphere1000mSphereMapped_0.asset");
         let Ok(input) = std::fs::read_to_string(&path) else {
             return;

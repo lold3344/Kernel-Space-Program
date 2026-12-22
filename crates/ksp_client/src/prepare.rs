@@ -23,8 +23,10 @@ pub fn prepare(scene: &SceneMeshes) -> Vec<PreparedDraw> {
     // material UV) instead of one per draw-instance (3.7). Vertex/UV data and
     // index slices are wrapped in Arc so every instance of the same mesh borrows
     // the same allocation.
-    let mut vertex_cache: std::collections::HashMap<(usize, [u64; 4]), std::sync::Arc<Vec<Vertex>>> =
-        std::collections::HashMap::new();
+    let mut vertex_cache: std::collections::HashMap<
+        (usize, [u64; 4]),
+        std::sync::Arc<Vec<Vertex>>,
+    > = std::collections::HashMap::new();
     let mut index_cache: std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u32>>> =
         std::collections::HashMap::new();
     for instance in &scene.instances {
@@ -32,8 +34,7 @@ pub fn prepare(scene: &SceneMeshes) -> Vec<PreparedDraw> {
             continue;
         }
         let mesh = &scene.meshes[instance.mesh_index];
-        for (submesh_index, material_index) in instance.submesh_materials.iter().enumerate()
-        {
+        for (submesh_index, material_index) in instance.submesh_materials.iter().enumerate() {
             let Some(material) = material_index.map(|id| &scene.materials[id]) else {
                 continue; // missing material: diagnosed once at load, not per draw
             };

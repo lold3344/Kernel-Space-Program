@@ -35,7 +35,7 @@ pub fn compile_wgsl(
     .map_err(|e| e.to_string())
 }
 
-use ash::{vk, Entry, Instance};
+use ash::{Entry, Instance, vk};
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString},

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ksp_assets::unity::{self, Document, Scene};
-use yaml_rust2::{yaml::Hash, Yaml};
+use yaml_rust2::{Yaml, yaml::Hash};
 
 const VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"KSPSCN01";
@@ -58,7 +58,7 @@ impl SceneCache {
                     return Ok(CachedScene {
                         scene,
                         status: CacheStatus::Hit,
-                    })
+                    });
                 }
                 Err(e) => Some(e),
             },

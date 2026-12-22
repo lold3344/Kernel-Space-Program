@@ -65,10 +65,10 @@ pub struct UnityHost {
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // fields read once GetComponent* registry is wired
 pub struct SceneComponent {
-    pub class_id: i32,            // Unity class id (4=Transform, 114=MonoBehaviour, …)
-    pub type_fullname: String,    // declaring type in Assembly-CSharp if 114
+    pub class_id: i32,         // Unity class id (4=Transform, 114=MonoBehaviour, …)
+    pub type_fullname: String, // declaring type in Assembly-CSharp if 114
     pub game_object_id: i64,
-    pub managed_obj_id: i64,      // Value::Ref(...) ↔ managed instance
+    pub managed_obj_id: i64, // Value::Ref(...) ↔ managed instance
 }
 
 /// Hierarchy node plus its attached component managed-object ids.
@@ -209,7 +209,8 @@ impl UnityHost {
                 };
                 return Ok(value);
             }
-            ("UnityEngine.Component", "get_transform") | ("UnityEngine.Component", "get_Transform") => {
+            ("UnityEngine.Component", "get_transform")
+            | ("UnityEngine.Component", "get_Transform") => {
                 // A Component's transform is the Transform (class 4) of the
                 // same GameObject — never the component itself.
                 let obj_id = args.first().and_then(obj_id).unwrap_or(-1);
@@ -312,7 +313,11 @@ impl UnityHost {
             }
             ("UnityEngine.Transform", "get_root") => {
                 let id = args.first().and_then(obj_id).unwrap_or(-1);
-                Return(if id >= 0 { Value::Ref(id as u32) } else { Value::Null })
+                Return(if id >= 0 {
+                    Value::Ref(id as u32)
+                } else {
+                    Value::Null
+                })
             }
 
             // --- Screen / SystemInfo / Shader (read-only device queries) -----
@@ -325,8 +330,13 @@ impl UnityHost {
             ("UnityEngine.Shader", "PropertyToID") => {
                 // Deterministic id from the property name; Unity hashes the
                 // same way (id only feeds shader-set lookups).
-                let name = args.first().and_then(|v| vm.read_string(v)).unwrap_or_default();
-                let id = name.bytes().fold(0i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32));
+                let name = args
+                    .first()
+                    .and_then(|v| vm.read_string(v))
+                    .unwrap_or_default();
+                let id = name
+                    .bytes()
+                    .fold(0i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32));
                 Return(Value::I4(id))
             }
 
@@ -359,9 +369,7 @@ impl UnityHost {
                     .unwrap_or_default();
                 let root = std::path::Path::new(&self.app_root);
                 let target = std::path::Path::new(&path);
-                let allowed = !path.is_empty()
-                    && target.is_absolute()
-                    && target.starts_with(root);
+                let allowed = !path.is_empty() && target.is_absolute() && target.starts_with(root);
                 if allowed {
                     let _ = std::fs::create_dir_all(target);
                 } else {
@@ -445,31 +453,33 @@ impl UnityHost {
                     _ => Return(Value::Null),
                 }
             }
-            ("UnityEngine.Vector3", "get_zero") => {
-                match vm.new_instance("UnityEngine.Vector3") {
-                    Ok(Some(v)) => Return(v),
-                    _ => Return(Value::Null),
-                }
-            }
+            ("UnityEngine.Vector3", "get_zero") => match vm.new_instance("UnityEngine.Vector3") {
+                Ok(Some(v)) => Return(v),
+                _ => Return(Value::Null),
+            },
             ("UnityEngine.Random", "Range") => {
                 // Return midpoint of range; deterministic for menu setup.
-                let min = args.first().and_then(|v| match v {
-                    Value::I4(i) => Some(*i as f32),
-                    Value::R4(f) => Some(*f),
-                    _ => None,
-                }).unwrap_or(0.0);
-                let max = args.get(1).and_then(|v| match v {
-                    Value::I4(i) => Some(*i as f32),
-                    Value::R4(f) => Some(*f),
-                    _ => None,
-                }).unwrap_or(1.0);
+                let min = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::I4(i) => Some(*i as f32),
+                        Value::R4(f) => Some(*f),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                let max = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::I4(i) => Some(*i as f32),
+                        Value::R4(f) => Some(*f),
+                        _ => None,
+                    })
+                    .unwrap_or(1.0);
                 Return(Value::R4((min + max) * 0.5))
             }
 
             _ => {
-                self.effects
-                    .unhandled
-                    .push(format!("{declaring}::{name}"));
+                self.effects.unhandled.push(format!("{declaring}::{name}"));
                 return Ok(NotAnIcall);
             }
         };

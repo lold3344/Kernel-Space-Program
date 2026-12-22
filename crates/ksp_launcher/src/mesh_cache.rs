@@ -68,7 +68,7 @@ impl MeshCache {
                     return Ok(CachedMesh {
                         mesh,
                         status: CacheStatus::Hit,
-                    })
+                    });
                 }
                 Err(error) => Some(error),
             },

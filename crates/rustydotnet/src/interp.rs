@@ -14,8 +14,8 @@ use crate::events::{Event, EventLog};
 use crate::heap::{Heap, Object};
 use crate::icall::{self, IcallOutcome};
 use crate::il::{Instr, Op, Operand};
-use crate::md_tables::{make_token, token_rid, token_table, TableId};
-use crate::signature::{parse_method_sig, TypeSig};
+use crate::md_tables::{TableId, make_token, token_rid, token_table};
+use crate::signature::{TypeSig, parse_method_sig};
 use crate::values::{HeapPtr, StaticSlot, Value};
 use std::rc::Rc;
 
@@ -188,11 +188,13 @@ impl Vm {
                     // cross-check against the rid. Return a deterministic
                     // synthetic rid from the hash — collisions are benign
                     // because handle fields are written positionally.
-                    let hash = type_name.bytes().fold(0u32, |h, b| {
-                        h.wrapping_mul(31).wrapping_add(b as u32)
-                    }) ^ row.name.bytes().fold(0u32, |h, b| {
-                        h.wrapping_mul(31).wrapping_add(b as u32)
-                    });
+                    let hash = type_name
+                        .bytes()
+                        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+                        ^ row
+                            .name
+                            .bytes()
+                            .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
                     // Reuse rid space above real FieldDef count — it's a
                     // pseudo-rid that only needs to be consistent within one
                     // call.
@@ -240,7 +242,10 @@ impl Vm {
                 // a reference type resets to null.
                 let rt = self.require_type(rid)?;
                 if rt.is_value_type {
-                    Ok(Value::ValueType(vec![Value::Null; rt.instance_fields.len()]))
+                    Ok(Value::ValueType(vec![
+                        Value::Null;
+                        rt.instance_fields.len()
+                    ]))
                 } else {
                     Ok(Value::Null)
                 }
@@ -252,10 +257,22 @@ impl Vm {
                 let fullname = format!("{}.{}", row.namespace, row.name);
                 let is_value = matches!(
                     fullname.as_str(),
-                    "System.Boolean" | "System.Byte" | "System.SByte" | "System.Char"
-                        | "System.Int16" | "System.UInt16" | "System.Int32" | "System.UInt32"
-                        | "System.Int64" | "System.UInt64" | "System.Single" | "System.Double"
-                        | "System.IntPtr" | "System.UIntPtr" | "System.Decimal" | "System.DateTime"
+                    "System.Boolean"
+                        | "System.Byte"
+                        | "System.SByte"
+                        | "System.Char"
+                        | "System.Int16"
+                        | "System.UInt16"
+                        | "System.Int32"
+                        | "System.UInt32"
+                        | "System.Int64"
+                        | "System.UInt64"
+                        | "System.Single"
+                        | "System.Double"
+                        | "System.IntPtr"
+                        | "System.UIntPtr"
+                        | "System.Decimal"
+                        | "System.DateTime"
                 );
                 Ok(if is_value { Value::I4(0) } else { Value::Null })
             }
@@ -275,7 +292,10 @@ impl Vm {
     /// Read a managed string reference back to Rust, if it points at one.
     pub fn read_string(&self, v: &Value) -> Option<String> {
         match v {
-            Value::Ref(r) => self.heap.get(*r).and_then(|o| o.as_str().map(str::to_string)),
+            Value::Ref(r) => self
+                .heap
+                .get(*r)
+                .and_then(|o| o.as_str().map(str::to_string)),
             _ => None,
         }
     }
@@ -338,7 +358,9 @@ impl Vm {
     }
 
     fn frame(&mut self) -> Result<&mut Frame> {
-        self.frames.last_mut().ok_or_else(|| Error::runtime("no frame"))
+        self.frames
+            .last_mut()
+            .ok_or_else(|| Error::runtime("no frame"))
     }
 
     pub fn run(&mut self) -> Result<(i32, u64)> {
@@ -449,9 +471,7 @@ impl Vm {
                 }
                 Some(format!("{base_name}<{}>", parts.join(", ")))
             }
-            TypeSig::SzArray(inner) => {
-                Some(format!("{}[]", self.type_sig_display_name(inner)?))
-            }
+            TypeSig::SzArray(inner) => Some(format!("{}[]", self.type_sig_display_name(inner)?)),
             TypeSig::String => Some("System.String".into()),
             TypeSig::Object => Some("System.Object".into()),
             TypeSig::I4 => Some("System.Int32".into()),
@@ -528,7 +548,11 @@ impl Vm {
                 // generic collections instead of an opaque byte count.
                 let declaring = match self.typespec_display_name(&spec.signature) {
                     Some(name) => name,
-                    None => format!("type-spec<{} bytes: {:02X?}>", spec.signature.len(), &spec.signature[..spec.signature.len().min(16)]),
+                    None => format!(
+                        "type-spec<{} bytes: {:02X?}>",
+                        spec.signature.len(),
+                        &spec.signature[..spec.signature.len().min(16)]
+                    ),
                 };
                 // Generic type from *this* assembly (TMP_ListPool`1<…>,
                 // List`1<…>): the method body lives in the open definition.
@@ -567,9 +591,8 @@ impl Vm {
         match res {
             CallResolution::Internal { method_rid, sig } => {
                 if sig.has_this {
-                    let this = this_obj.ok_or_else(|| {
-                        Error::runtime("instance call without `this`")
-                    })?;
+                    let this =
+                        this_obj.ok_or_else(|| Error::runtime("instance call without `this`"))?;
                     args.insert(0, this);
                 }
                 // Intercept layer 1: built-in icall table may shadow an
@@ -635,7 +658,11 @@ impl Vm {
                     Some(v)
                 })
             }
-            CallResolution::External { declaring_type, name, .. } => {
+            CallResolution::External {
+                declaring_type,
+                name,
+                ..
+            } => {
                 let mut full_args = args;
                 if let Some(this) = this_obj {
                     full_args.insert(0, this);
@@ -730,10 +757,7 @@ impl Vm {
             let control = self.exec_instr(&instr);
             if self.opts.trace {
                 let (depth, top) = match self.frames.last() {
-                    Some(f) => (
-                        f.stack.len(),
-                        f.stack.last().map(|v| format!("{:?}", v)),
-                    ),
+                    Some(f) => (f.stack.len(), f.stack.last().map(|v| format!("{:?}", v))),
                     None => (0, None),
                 };
                 self.events.push(Event::Trace {
@@ -756,11 +780,15 @@ impl Vm {
                         let msg = &exc.message;
                         let cur_il = instr.offset;
                         let handler_offset = self.frames.last().and_then(|f| {
-                            f.body.eh.iter().find(|c| {
-                                c.kind == 0 // catch
+                            f.body
+                                .eh
+                                .iter()
+                                .find(|c| {
+                                    c.kind == 0 // catch
                                     && cur_il >= c.try_offset
                                     && cur_il < c.try_offset + c.try_length
-                            }).map(|c| c.handler_offset)
+                                })
+                                .map(|c| c.handler_offset)
                         });
                         if let Some(handler_offset) = handler_offset {
                             // Push the exception object onto the stack
@@ -853,10 +881,16 @@ impl Vm {
                 _ => Err(Error::runtime("array byref on non-array")),
             },
             Local { frame, slot } => self
-                .resolve_heap_ptr(&HeapPtr::Local { frame: *frame, slot: *slot })
+                .resolve_heap_ptr(&HeapPtr::Local {
+                    frame: *frame,
+                    slot: *slot,
+                })
                 .cloned(),
             Arg { frame, slot } => self
-                .resolve_heap_ptr(&HeapPtr::Arg { frame: *frame, slot: *slot })
+                .resolve_heap_ptr(&HeapPtr::Arg {
+                    frame: *frame,
+                    slot: *slot,
+                })
                 .cloned(),
             Static(s) => self.resolve_heap_ptr(&HeapPtr::Static(*s)).cloned(),
             Raw(_) => Err(Error::unsupported("raw pointer dereference")),
@@ -878,12 +912,18 @@ impl Vm {
                 _ => Err(Error::runtime("array byref on non-array")),
             },
             Local { frame, slot } => {
-                let hp = HeapPtr::Local { frame: *frame, slot: *slot };
+                let hp = HeapPtr::Local {
+                    frame: *frame,
+                    slot: *slot,
+                };
                 *self.resolve_heap_ptr_mut(&hp)? = v;
                 Ok(())
             }
             Arg { frame, slot } => {
-                let hp = HeapPtr::Arg { frame: *frame, slot: *slot };
+                let hp = HeapPtr::Arg {
+                    frame: *frame,
+                    slot: *slot,
+                };
                 *self.resolve_heap_ptr_mut(&hp)? = v;
                 Ok(())
             }
@@ -995,7 +1035,9 @@ impl Vm {
                     return Err(Error::fmt_err("ldstr without token"));
                 };
                 if token_table(t) != Some(TableId::UserStrings) {
-                    return Err(Error::fmt_err(format!("ldstr token 0x{t:08X} not a #US ref")));
+                    return Err(Error::fmt_err(format!(
+                        "ldstr token 0x{t:08X} not a #US ref"
+                    )));
                 }
                 let s = self.asm.read_user_string(t)?;
                 let r = self.heap.alloc(Object::Str(s));
@@ -1087,7 +1129,10 @@ impl Vm {
                 if i >= self.frame()?.locals.len() {
                     return Err(Error::runtime(format!("local {i} out of range")));
                 }
-                push!(Value::ByRef(crate::values::ManagedPtr::Local { frame, slot: i }));
+                push!(Value::ByRef(crate::values::ManagedPtr::Local {
+                    frame,
+                    slot: i
+                }));
                 Ok(Control::Continue)
             }
             LdargaS | Ldarga => {
@@ -1096,7 +1141,10 @@ impl Vm {
                 if i >= self.frame()?.args.len() {
                     return Err(Error::runtime(format!("arg {i} out of range")));
                 }
-                push!(Value::ByRef(crate::values::ManagedPtr::Arg { frame, slot: i }));
+                push!(Value::ByRef(crate::values::ManagedPtr::Arg {
+                    frame,
+                    slot: i
+                }));
                 Ok(Control::Continue)
             }
 
@@ -1183,12 +1231,14 @@ impl Vm {
                 let r = match (&a, &b) {
                     (Value::I4(x), Value::I4(y)) => (*x as u32) > (*y as u32),
                     (Value::I8(x), Value::I8(y)) => (*x as u64) > (*y as u64),
-                    (Value::R4(_) | Value::R8(_), _) => {
-                        a.partial_cmp(&b).map(|o| o == std::cmp::Ordering::Greater).unwrap_or(true)
-                    }
-                    (_, Value::R4(_) | Value::R8(_)) => {
-                        a.partial_cmp(&b).map(|o| o == std::cmp::Ordering::Greater).unwrap_or(true)
-                    }
+                    (Value::R4(_) | Value::R8(_), _) => a
+                        .partial_cmp(&b)
+                        .map(|o| o == std::cmp::Ordering::Greater)
+                        .unwrap_or(true),
+                    (_, Value::R4(_) | Value::R8(_)) => a
+                        .partial_cmp(&b)
+                        .map(|o| o == std::cmp::Ordering::Greater)
+                        .unwrap_or(true),
                     (Value::Ref(_) | Value::Null, Value::Ref(_) | Value::Null) => {
                         // unordered ref comparison = reference inequality test
                         a != b
@@ -1214,9 +1264,10 @@ impl Vm {
                 let r = match (&a, &b) {
                     (Value::I4(x), Value::I4(y)) => (*x as u32) < (*y as u32),
                     (Value::I8(x), Value::I8(y)) => (*x as u64) < (*y as u64),
-                    (Value::R4(_) | Value::R8(_), _) | (_, Value::R4(_) | Value::R8(_)) => {
-                        a.partial_cmp(&b).map(|o| o == std::cmp::Ordering::Less).unwrap_or(false)
-                    }
+                    (Value::R4(_) | Value::R8(_), _) | (_, Value::R4(_) | Value::R8(_)) => a
+                        .partial_cmp(&b)
+                        .map(|o| o == std::cmp::Ordering::Less)
+                        .unwrap_or(false),
                     _ => return Err(Error::runtime("bad clt.un operands")),
                 };
                 push!(Value::I4(r as i32));
@@ -1231,10 +1282,10 @@ impl Vm {
                 push!(convert(target, v)?);
                 Ok(Control::Continue)
             }
-            ConvOvfI1 | ConvOvfI2 | ConvOvfI4 | ConvOvfI8 | ConvOvfU1 | ConvOvfU2
-            | ConvOvfU4 | ConvOvfU8 | ConvOvfI | ConvOvfU | ConvOvfI1Un | ConvOvfI2Un
-            | ConvOvfI4Un | ConvOvfI8Un | ConvOvfU1Un | ConvOvfU2Un | ConvOvfU4Un
-            | ConvOvfU8Un | ConvOvfIUn | ConvOvfUUn => {
+            ConvOvfI1 | ConvOvfI2 | ConvOvfI4 | ConvOvfI8 | ConvOvfU1 | ConvOvfU2 | ConvOvfU4
+            | ConvOvfU8 | ConvOvfI | ConvOvfU | ConvOvfI1Un | ConvOvfI2Un | ConvOvfI4Un
+            | ConvOvfI8Un | ConvOvfU1Un | ConvOvfU2Un | ConvOvfU4Un | ConvOvfU8Un | ConvOvfIUn
+            | ConvOvfUUn => {
                 let target = self.conv_target(instr.op);
                 let v = pop!();
                 push!(convert_checked(target, v)?);
@@ -1326,7 +1377,9 @@ impl Vm {
                             .unwrap_or_else(|| "?".to_string());
                         return Err(Error::managed(
                             "System.NullReferenceException",
-                            format!("Object reference not set to an instance of an object (in {where_})"),
+                            format!(
+                                "Object reference not set to an instance of an object (in {where_})"
+                            ),
                         ));
                     }
                     Some(v)
@@ -1346,7 +1399,9 @@ impl Vm {
                 let method_rid = match res {
                     CallResolution::Internal { method_rid, .. } => method_rid,
                     CallResolution::External {
-                        declaring_type, sig, ..
+                        declaring_type,
+                        sig,
+                        ..
                     } => {
                         // External .ctor: allocate an opaque handle and let the
                         // host hook run the constructor if it knows the type.
@@ -1400,10 +1455,9 @@ impl Vm {
                 let v = pop!();
                 Ok(Control::Return(Some(v)))
             }
-            Jmp | Calli | Ldvirtftn => Err(Error::unsupported(format!(
-                "{:?} not supported",
-                instr.op
-            ))),
+            Jmp | Calli | Ldvirtftn => {
+                Err(Error::unsupported(format!("{:?} not supported", instr.op)))
+            }
             // `ldftn` yields a function pointer token the VM can `call` — the
             // interpreter tracks it as an opaque native-int token, so a later
             // `calli`/delegate path can resolve it back. `calli` itself is
@@ -1485,7 +1539,8 @@ impl Vm {
                 // these on first use too. Only kicks in for MemberRef fields
                 // (external types) — internal statics have a cctor.
                 let is_memberref = token_table(t) == Some(crate::md_tables::TableId::MemberRef);
-                let v = if is_memberref && matches!(v, Value::Null | Value::I4(0) | Value::R4(0.0)) {
+                let v = if is_memberref && matches!(v, Value::Null | Value::I4(0) | Value::R4(0.0))
+                {
                     // Check the declared type is a reference type before
                     // materializing — a scalar static that is genuinely 0
                     // (int, float, bool) is NOT turned into a handle.
@@ -1498,12 +1553,18 @@ impl Vm {
                             let mut c = crate::b_cursor::Cursor::from_slice(&row.signature);
                             crate::signature::parse_field_sig(&mut c).ok()
                         })
-                        .map(|sig| matches!(
-                            sig,
-                            TypeSig::Class(_) | TypeSig::SzArray(_) | TypeSig::GenericInst(..)
-                                | TypeSig::String | TypeSig::Object
-                                | TypeSig::Var(_) | TypeSig::MVar(_)
-                        ))
+                        .map(|sig| {
+                            matches!(
+                                sig,
+                                TypeSig::Class(_)
+                                    | TypeSig::SzArray(_)
+                                    | TypeSig::GenericInst(..)
+                                    | TypeSig::String
+                                    | TypeSig::Object
+                                    | TypeSig::Var(_)
+                                    | TypeSig::MVar(_)
+                            )
+                        })
                         .unwrap_or(false);
                     if decl_is_ref {
                         let h = self.heap.alloc(Object::Handle {
@@ -1588,7 +1649,10 @@ impl Vm {
                 // Materialize value-type fields so a stfld on the returned
                 // byref can write into a concrete struct, not a Null.
                 self.ensure_value_type_field(r, slot, frid)?;
-                push!(Value::ByRef(crate::values::ManagedPtr::ObjectField { obj: r, field: slot }));
+                push!(Value::ByRef(crate::values::ManagedPtr::ObjectField {
+                    obj: r,
+                    field: slot
+                }));
                 Ok(Control::Continue)
             }
 
@@ -1727,8 +1791,8 @@ impl Vm {
             }
 
             // ---- indirect access through managed pointers ----
-            LdindI4 | LdindU4 | LdindI | LdindRef | LdindI8 | LdindR4 | LdindR8
-            | LdindI1 | LdindU1 | LdindI2 | LdindU2 => {
+            LdindI4 | LdindU4 | LdindI | LdindRef | LdindI8 | LdindR4 | LdindR8 | LdindI1
+            | LdindU1 | LdindI2 | LdindU2 => {
                 let v = pop!();
                 let Value::ByRef(p) = v else {
                     return Err(Error::runtime(format!("ldind on non-byref {v:?}")));
@@ -1757,9 +1821,7 @@ impl Vm {
                 };
                 Err(Error::managed(ty, msg))
             }
-            Rethrow => Err(Error::unsupported(
-                "rethrow is not supported",
-            )),
+            Rethrow => Err(Error::unsupported("rethrow is not supported")),
             Leave | LeaveS => {
                 // `leave` exits a protected block: run any finally clauses
                 // whose try-region encloses the current IL offset, then jump
@@ -1769,9 +1831,12 @@ impl Vm {
                     return Err(Error::fmt_err("leave without branch target"));
                 };
                 let cur_il = instr.offset;
-                let body = self.frames.last()
+                let body = self
+                    .frames
+                    .last()
                     .ok_or_else(|| Error::runtime("no frame"))?
-                    .body.clone();
+                    .body
+                    .clone();
                 // Collect finally clauses whose try covers the current IL.
                 let mut finally_offsets: Vec<u32> = body
                     .eh
@@ -1818,9 +1883,7 @@ impl Vm {
                     Ok(Control::Continue)
                 }
             }
-            Endfilter => Err(Error::unsupported(
-                "exception filters are not supported",
-            )),
+            Endfilter => Err(Error::unsupported("exception filters are not supported")),
             // ldtoken pushes a RuntimeHandle for a type/method/field token.
             // KSP uses it for typeof(X) and reflection lookups.
             Ldtoken => {
@@ -1953,9 +2016,9 @@ impl Vm {
         let Ok(row) = self.asm.md.field_row(&self.asm.pe, field_rid) else {
             return Ok(());
         };
-        let Ok(t) = crate::signature::parse_field_sig(
-            &mut crate::b_cursor::Cursor::from_slice(&row.signature),
-        ) else {
+        let Ok(t) = crate::signature::parse_field_sig(&mut crate::b_cursor::Cursor::from_slice(
+            &row.signature,
+        )) else {
             return Ok(());
         };
         let crate::signature::TypeSig::ValueType(type_token) = t else {
@@ -1980,7 +2043,8 @@ impl Vm {
             _ => 0,
         };
         let zv = Value::ValueType(vec![Value::Null; field_count]);
-        self.heap.write_field(obj, slot, zv)
+        self.heap
+            .write_field(obj, slot, zv)
             .map_err(|e| Error::runtime(format!("ensure value-type field: {e}")))
     }
 
@@ -2137,7 +2201,9 @@ impl Vm {
         if field_rid & 0x0080_0000 != 0 {
             return Ok((field_rid & 0x007F_FFFF) as usize % 64);
         }
-        Err(Error::fmt_err(format!("field rid {field_rid} has no owner")))
+        Err(Error::fmt_err(format!(
+            "field rid {field_rid} has no owner"
+        )))
     }
 
     fn binop(&mut self, f: impl FnOnce(Value, Value) -> Result<Value>) -> Result<Control> {
@@ -2184,8 +2250,14 @@ impl CallResolution {
 fn zero_value(t: &TypeSig) -> Value {
     match t {
         TypeSig::Void => Value::Null,
-        TypeSig::Boolean | TypeSig::I1 | TypeSig::U1 | TypeSig::I2 | TypeSig::U2
-        | TypeSig::Char | TypeSig::I4 | TypeSig::U4 => Value::I4(0),
+        TypeSig::Boolean
+        | TypeSig::I1
+        | TypeSig::U1
+        | TypeSig::I2
+        | TypeSig::U2
+        | TypeSig::Char
+        | TypeSig::I4
+        | TypeSig::U4 => Value::I4(0),
         TypeSig::I8 | TypeSig::U8 => Value::I8(0),
         TypeSig::I | TypeSig::U => Value::NativeInt(0),
         TypeSig::R4 => Value::R4(0.0),
@@ -2266,8 +2338,12 @@ fn convert_checked(target: ConvTarget, v: Value) -> Result<Value> {
         Value::R8(x) => *x as i64,
         other => return Err(Error::runtime(format!("cannot convert {other:?}"))),
     };
-    let overflow =
-        || Error::managed("System.OverflowException", "arithmetic operation overflowed");
+    let overflow = || {
+        Error::managed(
+            "System.OverflowException",
+            "arithmetic operation overflowed",
+        )
+    };
     Ok(match target {
         I1 => Value::I4(i8::try_from(x).map_err(|_| overflow())? as i32),
         U1 => Value::I4(u8::try_from(x).map_err(|_| overflow())? as i32),
@@ -2299,10 +2375,9 @@ fn eval_branch(op: Op, a: &Value, b: &Value) -> Result<bool> {
                     std::cmp::Ordering::Greater
                 }
             }
-            _ => {
-                a.partial_cmp(b)
-                    .ok_or_else(|| Error::runtime("incomparable values"))?
-            }
+            _ => a
+                .partial_cmp(b)
+                .ok_or_else(|| Error::runtime("incomparable values"))?,
         }
     } else {
         a.partial_cmp(b)

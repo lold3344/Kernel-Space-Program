@@ -52,7 +52,8 @@ pub enum IcallOutcome {
 /// fully-qualified declaring type, the method name and the evaluated
 /// arguments (`this` first for instance calls). Returning `NotAnIcall` makes
 /// the VM report the call as an unhandled external method.
-pub type HostCall = Box<dyn FnMut(&mut crate::interp::Vm, &str, &str, &[Value]) -> Result<IcallOutcome>>;
+pub type HostCall =
+    Box<dyn FnMut(&mut crate::interp::Vm, &str, &str, &[Value]) -> Result<IcallOutcome>>;
 
 /// Try to execute a target as an internal call.
 pub fn try_invoke(
@@ -243,9 +244,7 @@ pub fn try_invoke(
             });
             Ok(Return(Value::Ref(r)))
         }
-        ("UnityEngine.Shader", "PropertyToID") => {
-            Ok(Return(Value::I4(0)))
-        }
+        ("UnityEngine.Shader", "PropertyToID") => Ok(Return(Value::I4(0))),
         // --- Array helpers (avoid stelem/ldlen on null) -------------------
         ("System.Array", "get_Length") => {
             let len = match args.first() {
@@ -309,7 +308,8 @@ pub fn try_invoke(
             let r = vm.heap.alloc(Object::SzArray(Vec::new()));
             Ok(Return(Value::Ref(r)))
         }
-        ("System.IO.File", "WriteAllText") | ("System.IO.File", "WriteAllLines")
+        ("System.IO.File", "WriteAllText")
+        | ("System.IO.File", "WriteAllLines")
         | ("System.IO.Directory", "CreateDirectory") => Ok(Void),
         // --- String equality (instance Equals; static op_Equality above) ---
         ("System.String", "Equals") => {
@@ -386,7 +386,8 @@ pub fn try_invoke(
         },
         // --- Unity engine stubs (host-side, no real GPU/threads) -----------
         ("UnityEngine.RenderTexture", "Create") => Ok(Void),
-        ("UnityEngine.Texture", ".ctor") | ("UnityEngine.RenderTexture", ".ctor")
+        ("UnityEngine.Texture", ".ctor")
+        | ("UnityEngine.RenderTexture", ".ctor")
         | ("UnityEngine.Texture2D", ".ctor") => Ok(Void),
         ("System.Threading.Thread", "set_CurrentCulture")
         | ("System.Threading.Thread", "set_CurrentUICulture")
@@ -412,16 +413,25 @@ pub fn try_invoke(
         // --- UnityEngine runtime state (host answers, VM stays alive) ------
         ("UnityEngine.Application", "get_isPlaying")
         | ("UnityEngine.Application", "get_isEditor") => Ok(Return(Value::I4(1))),
-        ("UnityEngine.Camera", "set_orthographicSize") | ("UnityEngine.Camera", "set_fieldOfView")
-        | ("UnityEngine.Camera", "set_orthographic") | ("UnityEngine.Camera", "set_nearClipPlane")
-        | ("UnityEngine.Camera", "set_farClipPlane") | ("UnityEngine.Camera", "set_depth")
-        | ("UnityEngine.Camera", "set_backgroundColor") | ("UnityEngine.Camera", "set_clearFlags")
-        | ("UnityEngine.Camera", "set_cullingMask") | ("UnityEngine.Camera", "set_rect")
-        | ("UnityEngine.Camera", "set_aspect") | ("UnityEngine.Camera", "set_targetTexture") => Ok(Void),
-        ("UnityEngine.Camera", "get_orthographicSize") | ("UnityEngine.Camera", "get_fieldOfView")
-        | ("UnityEngine.Camera", "get_nearClipPlane") | ("UnityEngine.Camera", "get_farClipPlane")
+        ("UnityEngine.Camera", "set_orthographicSize")
+        | ("UnityEngine.Camera", "set_fieldOfView")
+        | ("UnityEngine.Camera", "set_orthographic")
+        | ("UnityEngine.Camera", "set_nearClipPlane")
+        | ("UnityEngine.Camera", "set_farClipPlane")
+        | ("UnityEngine.Camera", "set_depth")
+        | ("UnityEngine.Camera", "set_backgroundColor")
+        | ("UnityEngine.Camera", "set_clearFlags")
+        | ("UnityEngine.Camera", "set_cullingMask")
+        | ("UnityEngine.Camera", "set_rect")
+        | ("UnityEngine.Camera", "set_aspect")
+        | ("UnityEngine.Camera", "set_targetTexture") => Ok(Void),
+        ("UnityEngine.Camera", "get_orthographicSize")
+        | ("UnityEngine.Camera", "get_fieldOfView")
+        | ("UnityEngine.Camera", "get_nearClipPlane")
+        | ("UnityEngine.Camera", "get_farClipPlane")
         | ("UnityEngine.Camera", "get_depth") => Ok(Return(Value::R4(0.0))),
-        ("UnityEngine.Camera", "get_orthographic") | ("UnityEngine.Camera", "get_main")
+        ("UnityEngine.Camera", "get_orthographic")
+        | ("UnityEngine.Camera", "get_main")
         | ("UnityEngine.Camera", "get_current") => {
             if name == "get_orthographic" {
                 Ok(Return(Value::I4(0)))
@@ -459,28 +469,28 @@ pub fn try_invoke(
             Ok(Return(Value::Ref(r)))
         }
         ("UnityEngine.PlayerPrefs", "HasKey") => Ok(Return(Value::I4(0))),
-        ("UnityEngine.Behaviour", "set_enabled") | ("UnityEngine.Behaviour", "set_isActiveAndEnabled")
+        ("UnityEngine.Behaviour", "set_enabled")
+        | ("UnityEngine.Behaviour", "set_isActiveAndEnabled")
         | ("UnityEngine.Component", "set_enabled") => Ok(Void),
-        ("UnityEngine.Behaviour", "get_enabled") | ("UnityEngine.Behaviour", "get_isActiveAndEnabled") => {
-            Ok(Return(Value::I4(1)))
-        }
+        ("UnityEngine.Behaviour", "get_enabled")
+        | ("UnityEngine.Behaviour", "get_isActiveAndEnabled") => Ok(Return(Value::I4(1))),
         ("UnityEngine.GameObject", "SetActive") => Ok(Void),
         // Component lookup: Awake caches RectTransform/CanvasRenderer/etc.
         // via GetComponent/GetComponentInChildren. We can't model the scene
         // graph here — return the receiver itself so the assignment lands on
         // a real reference (scripts null-check these), and component-array
         // queries return empty arrays (scripts guard with Length checks).
-        ("UnityEngine.Component", "GetComponent") | ("UnityEngine.GameObject", "GetComponent")
+        ("UnityEngine.Component", "GetComponent")
+        | ("UnityEngine.GameObject", "GetComponent")
         | ("UnityEngine.Component", "GetComponentInParent")
         | ("UnityEngine.GameObject", "GetComponentInParent")
         | ("UnityEngine.Component", "GetComponentInChildren")
-        | ("UnityEngine.GameObject", "GetComponentInChildren") => {
-            match args.first() {
-                Some(v @ Value::Ref(_)) => Ok(Return(v.clone())),
-                _ => Ok(Return(Value::Null)),
-            }
-        }
-        ("UnityEngine.Component", "GetComponents") | ("UnityEngine.GameObject", "GetComponents")
+        | ("UnityEngine.GameObject", "GetComponentInChildren") => match args.first() {
+            Some(v @ Value::Ref(_)) => Ok(Return(v.clone())),
+            _ => Ok(Return(Value::Null)),
+        },
+        ("UnityEngine.Component", "GetComponents")
+        | ("UnityEngine.GameObject", "GetComponents")
         | ("UnityEngine.Component", "GetComponentsInChildren")
         | ("UnityEngine.GameObject", "GetComponentsInChildren")
         | ("UnityEngine.Component", "GetComponentsInParent")
@@ -488,9 +498,8 @@ pub fn try_invoke(
             let r = vm.heap.alloc(Object::SzArray(Vec::new()));
             Ok(Return(Value::Ref(r)))
         }
-        ("UnityEngine.GameObject", "get_activeSelf") | ("UnityEngine.GameObject", "get_activeInHierarchy") => {
-            Ok(Return(Value::I4(1)))
-        }
+        ("UnityEngine.GameObject", "get_activeSelf")
+        | ("UnityEngine.GameObject", "get_activeInHierarchy") => Ok(Return(Value::I4(1))),
         ("System.String", "Split") => {
             let s = fmt_value(vm, args.first().unwrap_or(&Value::Null));
             // Honour a separator when one is passed; otherwise split on
@@ -513,8 +522,10 @@ pub fn try_invoke(
             let r = vm.heap.alloc(Object::SzArray(items));
             Ok(Return(Value::Ref(r)))
         }
-        ("UnityEngine.PlayerPrefs", "SetInt") | ("UnityEngine.PlayerPrefs", "SetFloat")
-        | ("UnityEngine.PlayerPrefs", "SetString") | ("UnityEngine.PlayerPrefs", "Save") => Ok(Void),
+        ("UnityEngine.PlayerPrefs", "SetInt")
+        | ("UnityEngine.PlayerPrefs", "SetFloat")
+        | ("UnityEngine.PlayerPrefs", "SetString")
+        | ("UnityEngine.PlayerPrefs", "Save") => Ok(Void),
         ("UnityEngine.Input", "GetJoystickNames") => {
             let r = vm.heap.alloc(Object::SzArray(Vec::new()));
             Ok(Return(Value::Ref(r)))
@@ -529,7 +540,8 @@ pub fn try_invoke(
             let r = vm.heap.alloc(Object::Str(String::new()));
             Ok(Return(Value::Ref(r)))
         }
-        ("UnityEngine.Application", "get_version") | ("UnityEngine.Application", "get_productName") => {
+        ("UnityEngine.Application", "get_version")
+        | ("UnityEngine.Application", "get_productName") => {
             let r = vm.heap.alloc(Object::Str(String::new()));
             Ok(Return(Value::Ref(r)))
         }
@@ -684,9 +696,12 @@ pub fn try_invoke(
         | ("UnityEngine.SceneManagement.SceneManager", "add_sceneUnloaded")
         | ("UnityEngine.SceneManagement.SceneManager", "remove_sceneUnloaded") => Ok(Void),
         // --- LINQ (lazy sequences collapse to an empty inert enumerable) ---
-        ("System.Linq.Enumerable", "Where") | ("System.Linq.Enumerable", "Select")
-        | ("System.Linq.Enumerable", "ToList") | ("System.Linq.Enumerable", "ToArray")
-        | ("System.Linq.Enumerable", "OrderBy") | ("System.Linq.Enumerable", "Cast") => {
+        ("System.Linq.Enumerable", "Where")
+        | ("System.Linq.Enumerable", "Select")
+        | ("System.Linq.Enumerable", "ToList")
+        | ("System.Linq.Enumerable", "ToArray")
+        | ("System.Linq.Enumerable", "OrderBy")
+        | ("System.Linq.Enumerable", "Cast") => {
             let r = vm.heap.alloc(Object::Handle {
                 token: 0,
                 fields: Vec::new(),
@@ -699,10 +714,10 @@ pub fn try_invoke(
         ("System.Linq.Enumerable", "Count") | ("System.Linq.Enumerable", "Sum") => {
             Ok(Return(Value::I4(0)))
         }
-        ("System.Linq.Enumerable", "FirstOrDefault") | ("System.Linq.Enumerable", "First")
-        | ("System.Linq.Enumerable", "SingleOrDefault") | ("System.Linq.Enumerable", "Single") => {
-            Ok(Return(Value::Null))
-        }
+        ("System.Linq.Enumerable", "FirstOrDefault")
+        | ("System.Linq.Enumerable", "First")
+        | ("System.Linq.Enumerable", "SingleOrDefault")
+        | ("System.Linq.Enumerable", "Single") => Ok(Return(Value::Null)),
         // --- IEnumerable<T>/ICollection<T> on any instantiation -----------
         // LINQ chains and foreach loops on resolved generic collections.
         // Return an empty enumerator / zero count — the loop body never runs.
@@ -730,19 +745,20 @@ pub fn try_invoke(
             }
         }
         // --- Reflection (GameSettings enumerates fields via Type) ---------
-        ("System.Type", "GetFields") | ("System.Type", "GetProperties")
-        | ("System.Type", "GetMethods") | ("System.Type", "GetMembers") => {
+        ("System.Type", "GetFields")
+        | ("System.Type", "GetProperties")
+        | ("System.Type", "GetMethods")
+        | ("System.Type", "GetMembers") => {
             // Return an empty array — the caller iterates over zero fields.
             let r = vm.heap.alloc(Object::SzArray(Vec::new()));
             Ok(Return(Value::Ref(r)))
         }
-        ("System.Type", "GetField") | ("System.Type", "GetProperty")
+        ("System.Type", "GetField")
+        | ("System.Type", "GetProperty")
         | ("System.Type", "GetMethod") => Ok(Return(Value::Null)),
         // List<T>::ToArray — return an empty array (the list's contents are
         // opaque to the icall layer; callers iterate the result).
-        _ if declaring.starts_with("System.Collections.Generic.List`1<")
-            && name == "ToArray" =>
-        {
+        _ if declaring.starts_with("System.Collections.Generic.List`1<") && name == "ToArray" => {
             let r = vm.heap.alloc(Object::SzArray(Vec::new()));
             Ok(Return(Value::Ref(r)))
         }
@@ -764,8 +780,7 @@ pub fn try_invoke(
         // --- RuntimeHelpers::InitializeArray (new[]{...} with [fieldrva]) ---
         // Copies the field's RVA data from the PE image into the array.
         ("System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray") => {
-            let (Some(arr_ref), Some(Value::RuntimeHandle(handle))) =
-                (args.first(), args.get(1))
+            let (Some(arr_ref), Some(Value::RuntimeHandle(handle))) = (args.first(), args.get(1))
             else {
                 return Ok(Void);
             };

@@ -225,7 +225,9 @@ mod tests {
 
     #[test]
     fn original_material_when_available() {
-        let Some(root) = crate::install_root() else { return };
+        let Some(root) = crate::install_root() else {
+            return;
+        };
         let path = root.join("Assets/Material/MunScaledSpace.mat");
         if !path.is_file() {
             return;

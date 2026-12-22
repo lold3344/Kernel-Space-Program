@@ -93,7 +93,11 @@ impl PeImage {
                 let n = c.read_u32()? as usize;
                 (true, n, base)
             }
-            m => return Err(Error::fmt_err(format!("bad optional header magic 0x{m:04X}"))),
+            m => {
+                return Err(Error::fmt_err(format!(
+                    "bad optional header magic 0x{m:04X}"
+                )));
+            }
         };
 
         // Data directories start after the fixed optional header part.

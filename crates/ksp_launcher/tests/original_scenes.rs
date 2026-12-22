@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use ksp_assets::{guid::GuidIndex, SceneAssets};
+use ksp_assets::{SceneAssets, guid::GuidIndex};
 use ksp_launcher::scene_cache::{CacheStatus, SceneCache};
 
 #[test]
@@ -59,11 +59,13 @@ fn original_scenes_expand_from_cached_documents() {
             assert!(!assets.meshes.instances.is_empty(), "{name}: no renderers");
         }
         if name == "ksploading.unity" {
-            assert!(assets
-                .ui
-                .components
-                .iter()
-                .any(|c| c.kind == ksp_assets::ui::ComponentKind::Canvas));
+            assert!(
+                assets
+                    .ui
+                    .components
+                    .iter()
+                    .any(|c| c.kind == ksp_assets::ui::ComponentKind::Canvas)
+            );
         }
     }
 }

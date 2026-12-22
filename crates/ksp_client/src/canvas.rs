@@ -556,6 +556,7 @@ pub enum Graphic {
     Button {
         target: Option<i64>,
         method: Option<String>,
+        label: String,
     },
 }
 pub struct Element {
@@ -932,6 +933,7 @@ impl Canvas {
                         method: call
                             .and_then(|c| c["m_MethodName"].as_str())
                             .map(str::to_owned),
+                        label: String::new(),
                     }
                 }
                 ComponentKind::Image | ComponentKind::RawImage => {

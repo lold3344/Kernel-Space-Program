@@ -173,14 +173,21 @@ mod tests {
         ])
         .unwrap();
         assert!(ok, "{log}");
-        assert!(log.contains(".anim: files=1 parsed=1 failed=0 documents=1 classes=[74:1]"), "{log}");
-        assert!(log.contains(".asset: files=1 parsed=1 failed=0 documents=1 classes=[114:1]"), "{log}");
+        assert!(
+            log.contains(".anim: files=1 parsed=1 failed=0 documents=1 classes=[74:1]"),
+            "{log}"
+        );
+        assert!(
+            log.contains(".asset: files=1 parsed=1 failed=0 documents=1 classes=[114:1]"),
+            "{log}"
+        );
         assert!(log.contains("total files=2 failed=0"), "{log}");
     }
 
     #[test]
     fn reports_failures_and_continues() {
-        let (ok, log) = fixture(&[("good.anim", CLIP), ("bad.anim", "not yaml at all {{{")]).unwrap();
+        let (ok, log) =
+            fixture(&[("good.anim", CLIP), ("bad.anim", "not yaml at all {{{")]).unwrap();
         assert!(!ok);
         assert!(log.contains(".anim: files=2 parsed=1 failed=1"), "{log}");
         assert!(log.contains("FAIL"), "{log}");
@@ -189,6 +196,11 @@ mod tests {
 
     #[test]
     fn rejects_empty_scan() {
-        assert!(fixture(&[]).unwrap_err().to_string().contains("no supported"));
+        assert!(
+            fixture(&[])
+                .unwrap_err()
+                .to_string()
+                .contains("no supported")
+        );
     }
 }
