@@ -8,6 +8,15 @@ The project currently includes the loading screen and main menu. Core gameplay s
 
 Ready-to-play compiled builds are published on this GitHub repository's **[Releases](https://github.com/lold3344/Kernel-Space-Program/releases)** page. The repository itself contains the source code; compiled game builds are distributed through Releases only.
 
+## Game data requirements
+
+A compatible, legally obtained local installation of Kerbal Space Program is
+required to use the client, including downloaded builds. This repository does
+not include the original game's assemblies, proprietary assets, or recovered
+scene exports. Those files remain separate local inputs; downloading this
+project does not provide a copy of Kerbal Space Program or grant rights to its
+content.
+
 ## Source code
 
 The source code is public and available in this repository. The project is written in Rust and uses Cargo. Running the client from source requires a compatible local Kerbal Space Program installation.
