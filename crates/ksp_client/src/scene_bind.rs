@@ -51,6 +51,11 @@ pub struct BindReport {
     /// `(scene component fileID, managed type, this)` for every MonoBehaviour
     /// whose class resolved to a real TypeDef in the assembly.
     pub behaviours: Vec<(i64, Rc<str>, Value)>,
+    /// Behaviours on active GameObjects receive Awake, including disabled components.
+    pub awake_behaviours: Vec<(i64, Rc<str>, Value)>,
+    /// Behaviours on active GameObjects with m_Enabled set receive initial
+    /// OnEnable and Start.
+    pub enabled_behaviours: Vec<(i64, Rc<str>, Value)>,
     /// Human-readable notes about classes or fields that could not be bound
     /// (external scripts, non-scalar serialized values). Never silently
     /// dropped: the render/scene layer can surface them verbatim.
@@ -121,7 +126,16 @@ pub fn bind_scene(
                     let obj_id = value_id(&this).ok_or_else(|| {
                         format!("document {}: instance has no identity", doc.file_id)
                     })?;
-                    report.behaviours.push((doc.file_id, name.clone(), this));
+                    let behaviour = (doc.file_id, name.clone(), this);
+                    report.behaviours.push(behaviour.clone());
+                    let (awake_eligible, enable_eligible) =
+                        lifecycle_eligibility(&doc.data["MonoBehaviour"], node);
+                    if awake_eligible {
+                        report.awake_behaviours.push(behaviour.clone());
+                    }
+                    if enable_eligible {
+                        report.enabled_behaviours.push(behaviour);
+                    }
                     (114, name.to_string(), obj_id)
                 }
                 None => {
@@ -215,6 +229,15 @@ pub fn bind_scene(
     Ok(report)
 }
 
+fn lifecycle_eligibility(
+    mono: &Yaml,
+    node: Option<&ksp_assets::scene_graph::Node>,
+) -> (bool, bool) {
+    let active = node.is_some_and(|node| node.active_in_hierarchy);
+    let enabled = mono["m_Enabled"].as_i64().is_none_or(|value| value != 0);
+    (active, active && enabled)
+}
+
 /// Map one serialized YAML value onto a managed value. Object references
 /// resolve through the registry built in pass one; external assets resolve
 /// to null (Unity would hand us the imported object — loading it is a later
@@ -227,18 +250,9 @@ fn serialized_value(
     if value.is_badvalue() {
         return Ok(Value::Null);
     }
-    if let Some(hash) = value.as_hash() {
-        if hash.len() == 1
-            && hash
-                .keys()
-                .next()
-                .is_some_and(|k| k.as_str() == Some("fileID"))
-        {
-            let file_id = value["fileID"].as_i64().unwrap_or(0);
-            return Ok(match by_document.get(&file_id) {
-                Some(&obj_id) => Value::Ref(obj_id as u32),
-                None => Value::Null,
-            });
+    if value.as_hash().is_some() {
+        if let Some(reference) = serialized_object_reference(value, by_document) {
+            return Ok(reference);
         }
         return Err("nested struct value not supported".into());
     }
@@ -264,6 +278,23 @@ fn serialized_value(
         return Ok(rt.string(s));
     }
     Err("unsupported serialized value".into())
+}
+
+/// Resolve Unity's serialized PPtr shape without mistaking nested structs for references.
+fn serialized_object_reference(value: &Yaml, by_document: &HashMap<i64, i64>) -> Option<Value> {
+    let hash = value.as_hash()?;
+    let valid_key = |key: &Yaml| matches!(key.as_str(), Some("fileID" | "guid" | "type"));
+    if !hash.contains_key(&Yaml::String("fileID".into())) || !hash.keys().all(valid_key) {
+        return None;
+    }
+    let file_id = value["fileID"].as_i64()?;
+    Some(if file_id == 0 {
+        Value::Null
+    } else {
+        by_document
+            .get(&file_id)
+            .map_or(Value::Null, |&obj_id| Value::Ref(obj_id as u32))
+    })
 }
 
 /// Heap identity of a managed value, shared with the host's `object_index`.
@@ -353,6 +384,8 @@ fn unity_class_name(class_id: i32) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    mod serialized_reference_tests;
+
     const GAME_OBJECT: &str = "--- !u!1 &10\nGameObject:\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n  m_Name: root\n  m_IsActive: 1\n";
     const TRANSFORM: &str = "--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n  m_LocalPosition: {x: 0, y: 0, z: 0}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n";
 
@@ -374,6 +407,32 @@ mod tests {
         let scene = Scene::from_documents(ksp_assets::unity::parse(&input).unwrap()).unwrap();
         let graph = SceneGraph::from_scene(&scene).unwrap();
         Some((index, scene, graph))
+    }
+
+    fn settings_scene_index() -> Option<(GuidIndex, Scene, SceneGraph)> {
+        let root = ksp_assets::install_root()?.join("Assets");
+        let scene_path = root.join("_Scenes/kspsettings.unity");
+        let input = std::fs::read_to_string(&scene_path)
+            .unwrap_or_else(|error| panic!("{}: {error}", scene_path.display()));
+        let index = GuidIndex::scan(&root).expect("Settings GUID index must load");
+        let mut documents = ksp_assets::unity::parse_as(&input, "kspsettings.unity")
+            .expect("Settings scene must parse");
+        let prefab_instance = "--- !u!1001 &9223372036854775807\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: d4ecdd778dd663746a5d4a3a2a31c89f, type: 3}\n  m_Modification:\n    m_TransformParent: {fileID: 6}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n";
+        documents.extend(
+            ksp_assets::unity::parse(prefab_instance).expect("Settings prefab instance must parse"),
+        );
+        let source =
+            Scene::from_documents(documents).expect("Settings document IDs must be unique");
+        let assets = ksp_assets::SceneAssets::try_collect(&source, &index, |scene, graph| {
+            if let Some(screen) = scene.documents().iter().find(|doc| {
+                doc.class_id == 1 && doc.data["GameObject"]["m_Name"].as_str() == Some("Screen")
+            }) {
+                graph.set_active(screen.file_id, true)?;
+            }
+            Ok(())
+        })
+        .expect("Settings prefab expansion and scene collection must succeed");
+        Some((index, assets.documents, assets.graph))
     }
 
     #[test]
@@ -449,6 +508,81 @@ mod tests {
             .filter(|n| n.contains("not in the loaded assembly"))
             .count();
         assert_eq!(report.behaviours.len() + noted, mono_count);
+    }
+
+    #[test]
+    fn settings_prefab_expansion_reports_unbound_setup_prefab_reference() {
+        let Some((index, scene, graph)) = settings_scene_index() else {
+            return;
+        };
+        let settings_components = scene
+            .documents()
+            .iter()
+            .filter(|doc| {
+                doc.class_id == 114
+                    && doc.data["MonoBehaviour"]["m_Script"]["guid"]
+                        .as_str()
+                        .is_some()
+            })
+            .count();
+        assert!(
+            settings_components > 0,
+            "expanded Settings prefab must contain scripts"
+        );
+
+        let mut rt = runtime();
+        let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+        let unsupported_shapes: Vec<_> = report
+            .notes
+            .iter()
+            .filter(|note| {
+                note.contains("nested struct value") || note.contains("serialized arrays")
+            })
+            .cloned()
+            .collect();
+        let settings_screen = report
+            .behaviours
+            .iter()
+            .find(|(_, name, _)| name.as_ref() == "KSP.UI.Screens.Settings.SettingsScreen")
+            .expect("SettingsScreen resolves from the original prefab");
+        assert!(
+            !unsupported_shapes.is_empty(),
+            "the real Settings prefab should exercise serialized shapes before support is added"
+        );
+
+        let fields = rt.debug_field_names(&settings_screen.2);
+        assert!(fields.iter().any(|field| field == "setupPrefab"));
+        assert!(fields.iter().any(|field| field == "setup"));
+
+        // Capture the serialized preconditions before the one lifecycle call;
+        // invoking Awake twice would test a different stateful path.
+        let setup_before_awake = rt
+            .field_value(&settings_screen.2, "setup")
+            .expect("SettingsScreen.setup field is readable")
+            .expect("SettingsScreen has setup field");
+        let setup_prefab_before_awake = rt
+            .field_value(&settings_screen.2, "setupPrefab")
+            .expect("SettingsScreen.setupPrefab field is readable")
+            .expect("SettingsScreen has setupPrefab field");
+        assert!(
+            setup_before_awake.is_null(),
+            "setup should be empty before Awake"
+        );
+        assert!(
+            setup_prefab_before_awake.is_null(),
+            "serialized SettingsScreenSetup reference was not bound"
+        );
+
+        let awake = rt.invoke_message(&settings_screen.1, &settings_screen.2, "Awake");
+        assert!(awake.is_ok(), "SettingsScreen.Awake failed: {awake:?}");
+        let setup_after_awake = rt
+            .field_value(&settings_screen.2, "setup")
+            .expect("SettingsScreen.setup field remains readable")
+            .expect("SettingsScreen has setup field after Awake");
+        assert!(
+            setup_after_awake.is_null(),
+            "null setupPrefab unexpectedly populated setup"
+        );
     }
 
     #[test]
@@ -574,6 +708,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn test_node(active_in_hierarchy: bool) -> ksp_assets::scene_graph::Node {
+        ksp_assets::scene_graph::Node {
+            game_object_id: 10,
+            transform_id: 11,
+            name: "test".into(),
+            layer: 0,
+            renderers: Vec::new(),
+            active_self: active_in_hierarchy,
+            active_in_hierarchy,
+            parent: None,
+            local_position: [0.0; 3],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            local_scale: [1.0; 3],
+            local_matrix: [[0.0; 4]; 4],
+            world_matrix: [[0.0; 4]; 4],
+            rect_transform: None,
+            cameras: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inactive_hierarchy_is_excluded_from_initial_lifecycle() {
+        let mono = Yaml::Hash(
+            [(Yaml::String("m_Enabled".into()), Yaml::Integer(1))]
+                .into_iter()
+                .collect(),
+        );
+        let node = test_node(false);
+        assert_eq!(lifecycle_eligibility(&mono, Some(&node)), (false, false));
+    }
+
+    #[test]
+    fn disabled_behaviour_gets_awake_but_not_enable_or_start() {
+        let mono = Yaml::Hash(
+            [(Yaml::String("m_Enabled".into()), Yaml::Integer(0))]
+                .into_iter()
+                .collect(),
+        );
+        let node = test_node(true);
+        assert_eq!(lifecycle_eligibility(&mono, Some(&node)), (true, false));
+    }
+
+    #[test]
+    fn missing_enabled_defaults_to_enabled_for_initial_lifecycle() {
+        let mono = Yaml::Hash(Default::default());
+        let node = test_node(true);
+        assert_eq!(lifecycle_eligibility(&mono, Some(&node)), (true, true));
     }
 
     #[test]

@@ -86,6 +86,29 @@ mod tests {
     }
 
     #[test]
+    fn png_rows_remain_in_source_order() {
+        let pixels = [
+            255, 0, 0, 255, // top row
+            0, 0, 255, 255, // bottom row
+        ];
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+
+        let texture = decode_png(&bytes).unwrap();
+        assert_eq!((texture.width, texture.height), (1, 2));
+        assert_eq!(texture.rgba, pixels);
+    }
+
+    #[test]
     fn rgb_and_grayscale_expand_to_rgba() {
         let rgb = decode_png(&fixture(png::ColorType::Rgb, &[1, 2, 3, 4, 5, 6], false)).unwrap();
         assert_eq!(rgb.rgba, [1, 2, 3, 255, 4, 5, 6, 255]);

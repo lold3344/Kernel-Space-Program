@@ -185,6 +185,9 @@ impl Mesh {
             }
             Ok(Some(out))
         };
+        // Keep serialized values in Unity's native convention. The camera adapter
+        // handles Unity's +Z-forward view separately; UV.y is likewise kept raw
+        // because flipping it is a texture-upload convention, not mesh decoding.
         let positions = read_channel(0, 3)?
             .ok_or("missing positions")?
             .into_iter()
@@ -302,6 +305,33 @@ mod tests {
     }
 
     #[test]
+    fn preserves_unity_position_axes_and_uv_origin() {
+        // Unity stores UVs bottom-origin. This fixture intentionally uses a
+        // non-symmetric V value so a decoder-side flip would be observable.
+        let mut bytes = Vec::new();
+        for (position, uv) in [
+            ([1.0_f32, 2.0, 3.0], [0.125_f32, 0.25]),
+            ([-4.0, 5.0, -6.0], [0.5, 0.75]),
+            ([7.0, -8.0, 9.0], [1.0, 0.875]),
+        ] {
+            for value in position.into_iter().chain(uv) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let input = format!(
+            "--- !u!43 &43\nMesh:\n  m_Name: uv_axes\n  m_MeshCompression: 0\n  m_IndexFormat: 0\n  m_IndexBuffer: '000001000200'\n  m_SubMeshes:\n  - {{firstByte: 0, indexCount: 3, topology: 0, baseVertex: 0}}\n  m_VertexData:\n    m_VertexCount: 3\n    m_DataSize: 60\n    m_Channels:\n    - {{stream: 0, offset: 0, format: 0, dimension: 3}}\n    - {{stream: 0, offset: 0, format: 0, dimension: 0}}\n    - {{stream: 0, offset: 0, format: 0, dimension: 0}}\n    - {{stream: 0, offset: 0, format: 0, dimension: 0}}\n    - {{stream: 0, offset: 12, format: 0, dimension: 2}}\n    _typelessdata: '{hex}'\n"
+        );
+        let mesh = decode(&input).unwrap();
+        assert_eq!(mesh.positions[0], [1.0, 2.0, 3.0]);
+        assert_eq!(mesh.positions[1], [-4.0, 5.0, -6.0]);
+        assert_eq!(
+            mesh.uv0.unwrap(),
+            [[0.125, 0.25], [0.5, 0.75], [1.0, 0.875]]
+        );
+    }
+
+    #[test]
     fn real_mixed_format_meshes_when_available() {
         let Some(root) = crate::install_root() else {
             return;
@@ -323,16 +353,40 @@ mod tests {
     }
 
     #[test]
+    fn preserves_serialized_mesh_name() {
+        let input = fixture().replace("m_Name: triangle", "m_Name: triangle_0");
+        assert_eq!(decode(&input).unwrap().name, "triangle_0");
+    }
+
+    #[test]
     fn real_mesh_when_available() {
         let Some(root) = crate::install_root() else {
             return;
         };
-        let path = root.join("Assets/Mesh/GeoSphere1000mSphereMapped_0.asset");
-        let Ok(input) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let m = decode(&input).unwrap();
-        assert_eq!(m.name, "GeoSphere1000mSphereMapped");
+        let mesh_dir = root.join("Assets/Mesh");
+        let candidates = [
+            "GeoSphere1000mSphereMapped_0.asset",
+            "GeoSphere1000mSphereMapped.asset",
+        ];
+        let path = candidates
+            .iter()
+            .map(|name| mesh_dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "GeoSphere1000mSphereMapped mesh missing from {} (tried {})",
+                    mesh_dir.display(),
+                    candidates.join(", ")
+                )
+            });
+        let input =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let m = decode(&input).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let file_stem = path.file_stem().unwrap().to_string_lossy();
+        assert_eq!(
+            m.name, file_stem,
+            "serialized name should identify its asset file"
+        );
         assert_eq!(m.positions.len(), 16131);
         assert_eq!(m.indices.len(), 96000);
         assert_eq!(&m.indices[..3], &[0, 1, 2]);

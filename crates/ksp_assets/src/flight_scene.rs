@@ -8,6 +8,45 @@ use crate::unity::{Document, Scene};
 use std::path::Path;
 use yaml_rust2::Yaml;
 
+/// Flight scene content loaded through the same prefab, graph, and mesh loaders
+/// used by the client scenes. This represents original serialized scene and
+/// render assets only; it does not start simulation or execute behaviour scripts.
+pub struct LoadedFlightScene {
+    pub assets: crate::SceneAssets,
+    pub dependencies: Vec<AssetDependency>,
+    index: GuidIndex,
+}
+
+impl LoadedFlightScene {
+    pub fn input_handlers(&self) -> FlightInputSearch<'_> {
+        find_flight_input_handlers(&self.assets.documents, Some(&self.index))
+    }
+}
+
+/// Load an original Unity flight scene and its indexed assets. The scene and
+/// asset tree remain caller-selected so game data is never copied into source.
+pub fn load_flight_scene(
+    scene_path: impl AsRef<Path>,
+    asset_root: impl AsRef<Path>,
+) -> Result<LoadedFlightScene, String> {
+    let scene_path = scene_path.as_ref();
+    let asset_root = asset_root.as_ref();
+    let source_text = std::fs::read_to_string(scene_path)
+        .map_err(|error| format!("{}: {error}", scene_path.display()))?;
+    let source = Scene::from_documents(
+        crate::unity::parse(&source_text).map_err(|error| error.to_string())?,
+    )?;
+    let index = GuidIndex::scan(asset_root)
+        .map_err(|error| format!("{}: {error}", asset_root.display()))?;
+    let assets = crate::SceneAssets::try_collect(&source, &index, |_, _| Ok(()))?;
+    let dependencies = scene_asset_dependencies(&assets.documents, &index);
+    Ok(LoadedFlightScene {
+        assets,
+        dependencies,
+        index,
+    })
+}
+
 /// The script GUID observed on GameLogic in the original pFlight4 scene.
 pub const FLIGHT_INPUT_HANDLER_GUID: &str = "6ef3217df1e0aeefa4cc736a7c238611";
 
@@ -301,18 +340,21 @@ mod tests {
         let sprite = "cccccccccccccccccccccccccccccccc";
         std::fs::write(dir.join("a.mat.meta"), format!("guid: {material}\n")).unwrap();
         std::fs::write(dir.join("t.png.meta"), format!("guid: {texture}\n")).unwrap();
-        std::fs::write(dir.join("a.mat"), format!("--- !u!21 &2100000\nMaterial:\n  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {texture}, type: 3}}\n")).unwrap();
+        std::fs::write(dir.join("a.mat"), format!("--- !u!21 &2100000\nMaterial:\n  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {texture}, type: 3}}\n    - _DetailTex:\n        m_Texture: {{fileID: 2800001, guid: {texture}, type: 3}}\n")).unwrap();
         let text = format!(
             "--- !u!23 &1\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {material}, type: 2}}\n  m_Sprite: {{fileID: 21300000, guid: {sprite}, type: 3}}\n"
         );
         let scene = Scene::from_documents(unity::parse(&text).unwrap()).unwrap();
         let index = GuidIndex::scan(&dir).unwrap();
         let deps = scene_asset_dependencies(&scene, &index);
-        assert_eq!(deps.len(), 3);
-        assert!(
-            deps.iter()
-                .any(|d| d.guid == texture && d.source == dir.join("a.mat"))
-        );
+        assert_eq!(deps.len(), 4);
+        let material_texture_refs: Vec<_> = deps
+            .iter()
+            .filter(|d| d.guid == texture && d.source == dir.join("a.mat"))
+            .collect();
+        assert_eq!(material_texture_refs.len(), 2);
+        assert!(material_texture_refs.iter().any(|d| d.file_id == 2800000));
+        assert!(material_texture_refs.iter().any(|d| d.file_id == 2800001));
         assert!(
             deps.iter()
                 .any(|d| d.guid == sprite && d.asset_path.is_none())
@@ -402,21 +444,19 @@ mod tests {
         ) else {
             return;
         };
-        let scene = Scene::from_documents(
-            unity::parse(&std::fs::read_to_string(scene_path).unwrap()).unwrap(),
-        )
-        .unwrap();
-        let index = GuidIndex::scan(asset_root).unwrap();
-        let result = find_flight_input_handlers(&scene, Some(&index));
+        let loaded = load_flight_scene(scene_path, asset_root).unwrap();
+        let result = loaded.input_handlers();
         let handler = result
             .handlers
             .iter()
-            .find(|h| h.game_object.file_id == 2 && h.component.file_id == 50)
-            .expect("GameLogic component 50");
+            .find(|h| h.game_object.data["GameObject"]["m_Name"].as_str() == Some("GameLogic"))
+            .expect("GameLogic flight input handler");
         assert_eq!(
             handler.game_object.data["GameObject"]["m_Name"].as_str(),
             Some("GameLogic")
         );
+        assert!(!loaded.assets.graph.nodes.is_empty());
+        assert!(!loaded.assets.cameras.is_empty());
         assert_eq!(
             handler
                 .script_path

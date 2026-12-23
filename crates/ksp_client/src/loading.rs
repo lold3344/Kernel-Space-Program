@@ -31,6 +31,61 @@ struct LoadingState {
     fade_in: f32,
     display: f32,
     fade_out: f32,
+    tips: Vec<String>,
+    tip_time: f32,
+}
+
+impl LoadingState {
+    fn from_yaml(state: &Yaml, textures: Vec<usize>) -> Result<Self, String> {
+        let fade_in = tmp::scalar(state, "fadeInTime")? as f32;
+        let display = tmp::scalar(state, "displayTime")? as f32;
+        let fade_out = tmp::scalar(state, "fadeOutTime")? as f32;
+        if [fade_in, display, fade_out]
+            .iter()
+            .any(|time| !time.is_finite() || *time < 0.0)
+        {
+            return Err("Loading: invalid screen state timing".into());
+        }
+        let tips = tmp::array(state, "tips")?
+            .iter()
+            .map(|tip| {
+                tip.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Loading: invalid tip localization key".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let tip_time = tmp::scalar(state, "tipTime")?;
+        if !tip_time.is_finite() || tip_time < 0.0 || tip_time > f32::MAX as f64 {
+            return Err("Loading: invalid tip timing".into());
+        }
+        let tip_time = tip_time as f32;
+        Ok(Self {
+            textures,
+            fade_in,
+            display,
+            fade_out,
+            tips,
+            tip_time,
+        })
+    }
+
+    fn image_duration(&self) -> f64 {
+        f64::from(self.fade_in) + f64::from(self.display) + f64::from(self.fade_out)
+    }
+
+    fn tip_at(&self, elapsed: f64) -> &str {
+        if self.tips.is_empty() {
+            return "";
+        }
+        // No translation table is recovered for loading tips. Retain the exact
+        // serialized keys; a zero interval holds the first entry without division.
+        let index = if self.tip_time > 0.0 {
+            ((elapsed / f64::from(self.tip_time)).floor() % self.tips.len() as f64) as usize
+        } else {
+            0
+        };
+        &self.tips[index]
+    }
 }
 
 impl Loading {
@@ -84,21 +139,7 @@ impl Loading {
             if state_textures.is_empty() {
                 return Err("Loading: recovered screen state has no images".into());
             }
-            let fade_in = tmp::scalar(state, "fadeInTime")? as f32;
-            let display = tmp::scalar(state, "displayTime")? as f32;
-            let fade_out = tmp::scalar(state, "fadeOutTime")? as f32;
-            if [fade_in, display, fade_out]
-                .iter()
-                .any(|time| !time.is_finite() || *time < 0.0)
-            {
-                return Err("Loading: invalid screen state timing".into());
-            }
-            states.push(LoadingState {
-                textures: state_textures,
-                fade_in,
-                display,
-                fade_out,
-            });
+            states.push(LoadingState::from_yaml(state, state_textures)?);
         }
         if states.is_empty() {
             return Err("Loading: recovered screen states are empty".into());
@@ -209,6 +250,11 @@ impl Loading {
         canvas.diagnostics.push(
             "Loading: original splash states, TMP labels and progress controls recovered".into(),
         );
+        if states.iter().any(|state| !state.tips.is_empty()) {
+            canvas.diagnostics.push(
+                "Loading: cycling serialized tips by tipTime; localization keys retained without translation".into(),
+            );
+        }
         Ok(Self {
             reference_height,
             screen,
@@ -231,37 +277,18 @@ impl Loading {
 
     pub fn text(&self, id: i64) -> Option<String> {
         match id {
-            126 => Some("Loading KSP".into()),
+            126 => Some(tip_at(&self.states, self.started.elapsed().as_secs_f64()).to_owned()),
             127 | 129 => Some(format!("{}  {:.0}%", self.title, self.fraction * 100.0)),
             _ => None,
         }
     }
 
     pub fn screen(&self) -> (usize, f32, f32) {
-        let elapsed = self.started.elapsed().as_secs_f32();
-        let mut cursor = 0.0;
-        for state in &self.states {
-            for &texture in &state.textures {
-                let duration = state.fade_in + state.display + state.fade_out;
-                if elapsed < cursor + duration {
-                    let local = elapsed - cursor;
-                    let alpha = if local < state.fade_in {
-                        (local / state.fade_in.max(f32::EPSILON)).clamp(0.0, 1.0)
-                    } else if local < state.fade_in + state.display {
-                        1.0
-                    } else {
-                        (1.0 - (local - state.fade_in - state.display)
-                            / state.fade_out.max(f32::EPSILON))
-                        .clamp(0.0, 1.0)
-                    };
-                    return (texture, alpha, self.screen_aspects[texture]);
-                }
-                cursor += duration;
-            }
-        }
-        let last = self.states.last().expect("validated non-empty states");
-        let texture = *last.textures.last().expect("validated non-empty images");
-        (texture, 1.0, self.screen_aspects[texture])
+        screen_at(
+            &self.states,
+            &self.screen_aspects,
+            self.started.elapsed().as_secs_f64(),
+        )
     }
 
     pub fn rect(&self, element: &Element, w: f32, h: f32) -> OverlayRect {
@@ -301,6 +328,56 @@ impl Loading {
     }
 }
 
+fn state_at(states: &[LoadingState], elapsed: f64) -> (&LoadingState, f64) {
+    let total_duration: f64 = states
+        .iter()
+        .map(|state| state.image_duration() * state.textures.len() as f64)
+        .sum();
+    let elapsed = if total_duration > 0.0 && elapsed.is_finite() {
+        elapsed.max(0.0).rem_euclid(total_duration)
+    } else {
+        0.0
+    };
+    let mut cursor = 0.0;
+    for state in states {
+        let duration = state.image_duration() * state.textures.len() as f64;
+        if elapsed < cursor + duration {
+            return (state, elapsed - cursor);
+        }
+        cursor += duration;
+    }
+    (states.last().expect("validated non-empty states"), 0.0)
+}
+
+fn tip_at(states: &[LoadingState], elapsed: f64) -> &str {
+    let (state, local) = state_at(states, elapsed);
+    state.tip_at(local)
+}
+
+fn screen_at(states: &[LoadingState], aspects: &[f32], elapsed: f64) -> (usize, f32, f32) {
+    let (state, local) = state_at(states, elapsed);
+    let duration = state.image_duration();
+    if duration > 0.0 {
+        let index = ((local / duration).floor() as usize).min(state.textures.len() - 1);
+        let texture = state.textures[index];
+        let local = local - index as f64 * duration;
+        let fade_in = f64::from(state.fade_in);
+        let display = f64::from(state.display);
+        let alpha = if local < fade_in {
+            local / fade_in
+        } else if local < fade_in + display {
+            1.0
+        } else if state.fade_out > 0.0 {
+            1.0 - (local - fade_in - display) / f64::from(state.fade_out)
+        } else {
+            1.0
+        };
+        return (texture, alpha.clamp(0.0, 1.0) as f32, aspects[texture]);
+    }
+    let texture = *state.textures.last().expect("validated non-empty images");
+    (texture, 1.0, aspects[texture])
+}
+
 fn layout_chain<'a>(
     nodes: &'a [ksp_assets::scene_graph::Node],
     mut node: &'a ksp_assets::scene_graph::Node,
@@ -338,6 +415,144 @@ fn layout_chain<'a>(
 mod tests {
     use super::*;
     #[test]
+    fn splash_sequence_repeats_original_state_timing() {
+        let states = vec![
+            LoadingState {
+                textures: vec![0],
+                fade_in: 1.0,
+                display: 2.5,
+                fade_out: 2.0,
+                tips: vec!["#autoLOC_first".into()],
+                tip_time: 15.0,
+            },
+            LoadingState {
+                textures: vec![1, 2],
+                fade_in: 2.0,
+                display: 20.0,
+                fade_out: 3.0,
+                tips: vec!["#autoLOC_second".into()],
+                tip_time: 8.0,
+            },
+        ];
+        let aspects = [16.0 / 9.0, 4.0 / 3.0, 1.0];
+
+        assert_eq!(screen_at(&states, &aspects, 0.0), (0, 0.0, 16.0 / 9.0));
+        assert_eq!(screen_at(&states, &aspects, 1.0), (0, 1.0, 16.0 / 9.0));
+        let (texture, alpha, _) = screen_at(&states, &aspects, 4.5);
+        assert_eq!(texture, 0);
+        assert!((alpha - 0.5).abs() < f32::EPSILON);
+        assert_eq!(screen_at(&states, &aspects, 5.5), (1, 0.0, 4.0 / 3.0));
+        assert_eq!(screen_at(&states, &aspects, 30.5), (2, 0.0, 1.0));
+        assert_eq!(screen_at(&states, &aspects, 55.5), (0, 0.0, 16.0 / 9.0));
+    }
+
+    #[test]
+    fn tips_cycle_by_serialized_interval_and_follow_the_active_screen_state() {
+        // Synthetic recovery-shaped fixture: no game assets or translations.
+        let root = yaml_rust2::YamlLoader::load_from_str(
+            r##"{"screens": [
+                {"fadeInTime": 1.0, "displayTime": 2.5, "fadeOutTime": 2.0,
+                 "tips": ["#autoLOC_test_intro"], "tipTime": 15.0},
+                {"fadeInTime": 2.0, "displayTime": 20.0, "fadeOutTime": 3.0,
+                 "tips": ["#autoLOC_test_A", "#autoLOC_test_B"], "tipTime": 8.0}
+            ]}"##,
+        )
+        .unwrap();
+        let screens = tmp::array(&root[0], "screens").unwrap();
+        let states = vec![
+            LoadingState::from_yaml(&screens[0], vec![0]).unwrap(),
+            LoadingState::from_yaml(&screens[1], vec![1, 2]).unwrap(),
+        ];
+        let aspects = [1.0; 3];
+
+        for (elapsed, expected, texture) in [
+            (0.0, "#autoLOC_test_intro", 0),
+            (5.499, "#autoLOC_test_intro", 0),
+            (5.5, "#autoLOC_test_A", 1),
+            (13.499, "#autoLOC_test_A", 1),
+            (13.5, "#autoLOC_test_B", 1),
+            (21.5, "#autoLOC_test_A", 1),
+            (29.5, "#autoLOC_test_B", 1),
+            (30.5, "#autoLOC_test_B", 2),
+            (37.5, "#autoLOC_test_A", 2),
+            (55.5, "#autoLOC_test_intro", 0),
+        ] {
+            assert_eq!(tip_at(&states, elapsed), expected, "time {elapsed}");
+            assert_eq!(screen_at(&states, &aspects, elapsed).0, texture);
+        }
+    }
+
+    #[test]
+    fn tip_parser_rejects_malformed_keys_and_invalid_intervals() {
+        for (tips, interval) in [
+            ("[null]", "8.0"),
+            ("[17]", "8.0"),
+            ("{}", "8.0"),
+            ("[]", "-1.0"),
+            ("[]", ".nan"),
+            ("[]", ".inf"),
+            ("[]", "1e300"),
+            ("[]", "null"),
+        ] {
+            let fixture = format!(
+                "fadeInTime: 1.0\ndisplayTime: 2.0\nfadeOutTime: 1.0\ntips: {tips}\ntipTime: {interval}"
+            );
+            let root = yaml_rust2::YamlLoader::load_from_str(&fixture).unwrap();
+            assert!(
+                LoadingState::from_yaml(&root[0], vec![0]).is_err(),
+                "accepted {fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_zero_interval_tip_data_is_safe() {
+        let empty = LoadingState {
+            textures: vec![0],
+            fade_in: 0.0,
+            display: 1.0,
+            fade_out: 0.0,
+            tips: vec![],
+            tip_time: 1.0,
+        };
+        let zero_interval = LoadingState {
+            textures: vec![0],
+            fade_in: 0.0,
+            display: 1.0,
+            fade_out: 0.0,
+            tips: vec!["#autoLOC_zero".into(), "#autoLOC_next".into()],
+            tip_time: 0.0,
+        };
+        assert_eq!(empty.tip_at(100.0), "");
+        assert_eq!(zero_interval.tip_at(100.0), "#autoLOC_zero");
+    }
+
+    #[test]
+    fn original_loading_buffer_loads_as_a_non_visual_transition_scene() {
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
+        let path = root.join("Assets/_Scenes/loadingBuffer.unity");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let scene = ksp_assets::unity::Scene::from_documents(
+            ksp_assets::unity::parse_as(&source, "loadingBuffer.unity").unwrap(),
+        )
+        .unwrap();
+        let assets = SceneAssets::collect(&scene, &Default::default(), |_, _| {}).unwrap();
+        let canvas = Canvas::collect(&assets, &Default::default());
+
+        assert!(
+            assets
+                .graph
+                .nodes
+                .iter()
+                .any(|node| node.name == "AudioListener")
+        );
+        assert!(canvas.elements.is_empty());
+        assert!(canvas.textures.is_empty());
+    }
+
+    #[test]
     fn loading_textures_follow_serialized_states_and_progress_starts_empty() {
         let (Some(root), Some(path)) = (
             ksp_assets::install_root(),
@@ -358,6 +573,10 @@ mod tests {
         assert_eq!(loading.states[1].textures.len(), 1);
         assert_eq!(loading.states[2].textures.len(), 1);
         assert_eq!(loading.states[3].textures.len(), 30);
+        assert_eq!(loading.states[0].tips, ["#autoLOC_7001100"]);
+        assert_eq!(loading.states[0].tip_time, 15.0);
+        assert_eq!(loading.states[3].tips.len(), 94);
+        assert_eq!(loading.states[3].tip_time, 8.0);
         let bar = canvas
             .elements
             .iter()

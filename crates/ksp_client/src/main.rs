@@ -1,11 +1,13 @@
 mod camera;
 mod canvas;
+mod credits;
 mod ksp_install;
 mod loading;
 mod menu;
 mod prepare;
 mod runtime;
 mod scene_bind;
+mod space_center_scene;
 mod tmp;
 mod unity_host;
 
@@ -462,6 +464,7 @@ enum Phase {
     MainMenu,
     Settings,
     Credits,
+    SpaceCenter,
 }
 
 fn stage<T, E>(
@@ -599,6 +602,52 @@ fn select_menu_environment(scene: &Scene, graph: &mut SceneGraph) -> Vec<String>
     diagnostics
 }
 
+fn integrate_credits(
+    loaded: credits::CreditsScene,
+    graph: &SceneGraph,
+    meshes: &mut SceneMeshes,
+    draws: &mut Vec<prepare::PreparedDraw>,
+) -> Result<Vec<String>, String> {
+    let texture_offset = meshes.textures.len();
+    let credits_draw_count = loaded.draws.len();
+    let mut diagnostics = loaded.diagnostics;
+    for (ordinal, draw) in loaded.draws.into_iter().enumerate() {
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.game_object_id == draw.game_object_id)
+            .ok_or_else(|| {
+                format!(
+                    "Credits TextMesh {}: GameObject {} is absent from the original scene graph",
+                    draw.component_id, draw.game_object_id
+                )
+            })?;
+        let mut texture = draw.texture;
+        for pixel in texture.rgba.chunks_exact_mut(4) {
+            pixel[0] = (f32::from(pixel[0]) * draw.color[0].clamp(0.0, 1.0)) as u8;
+            pixel[1] = (f32::from(pixel[1]) * draw.color[1].clamp(0.0, 1.0)) as u8;
+            pixel[2] = (f32::from(pixel[2]) * draw.color[2].clamp(0.0, 1.0)) as u8;
+            pixel[3] = (f32::from(pixel[3]) * draw.color[3].clamp(0.0, 1.0)) as u8;
+        }
+        meshes.textures.push(texture);
+        draws.push(prepare::PreparedDraw {
+            game_object_id: draw.game_object_id,
+            mesh_index: usize::MAX - ordinal,
+            submesh_index: 0,
+            vertices: Arc::new(draw.vertices),
+            indices: Arc::new(draw.indices),
+            texture_index: texture_offset + ordinal,
+            world_matrix: draw.world_matrix,
+            layer: node.layer,
+            transparent: draw.transparent,
+        });
+    }
+    diagnostics.push(format!(
+        "{credits_draw_count} original TextMesh draws mapped to scene nodes"
+    ));
+    Ok(diagnostics)
+}
+
 impl LoadedScene {
     fn load(
         _root: &Path,
@@ -635,6 +684,16 @@ impl LoadedScene {
         };
         let mut menu = None;
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
+            if name == "spaceCenter.unity" {
+                let loaded =
+                    space_center_scene::load_space_center_scene(&path, root.join("Assets"))?;
+                let _ = proxy.send_event(LoadEvent::Progress(format!(
+                    "spaceCenter: {} source facilities ({} active); rendering expanded SceneAssets",
+                    loaded.facilities.len(),
+                    loaded.active_facilities().count()
+                )));
+                return Ok(loaded.source);
+            }
             SceneAssets::try_collect(&scene, index, |scene, graph| {
                 if name == "kspsettings.unity"
                     && let Some(screen) = scene.documents().iter().find(|doc| {
@@ -700,6 +759,16 @@ impl LoadedScene {
         let mut draws = load_stage(proxy, &format!("{name} draw preparation"), || {
             Ok::<_, std::convert::Infallible>(prepare::prepare(&meshes))
         })?;
+        if name == "kspcredits.unity" {
+            let loaded = credits::load_original(&root.join("Assets"))?;
+            let credits_draw_count = loaded.draws.len();
+            for diagnostic in integrate_credits(loaded, &graph, &mut meshes, &mut draws)? {
+                let _ = proxy.send_event(LoadEvent::Progress(format!("Credits: {diagnostic}")));
+            }
+            let _ = proxy.send_event(LoadEvent::Progress(format!(
+                "Credits: integrated {credits_draw_count} original TextMesh draws"
+            )));
+        }
         if name == "kspMainMenu.unity" {
             if let Some((path, root)) = &recovered {
                 let recovered = tmp::load(path, root, &scene, &graph, tmp::SdfOptions::default())
@@ -806,15 +875,20 @@ fn bind_scene_scripts(
     for note in &report.notes {
         let _ = proxy.send_event(LoadEvent::Progress(format!("bind: {note}")));
     }
-    // Load order phase one; a throwing Awake is reported, not hidden, and the
-    // scene still presents (Unity would log the exception and continue).
-    if let Err(e) = rt.run_awake(&report.behaviours) {
+    // Initial Unity load eligibility: Awake runs on active hierarchy objects
+    // even when the Behaviour itself is disabled. OnEnable and Start require
+    // both active hierarchy and an enabled Behaviour. This is only the initial
+    // scene pass; runtime enable/disable scheduling remains unsolved.
+    if let Err(e) = rt.dispatch_message(&report.awake_behaviours, "Awake") {
         let _ = proxy.send_event(LoadEvent::Progress(format!("scripts Awake: {e}")));
     }
-    // Phase two: Start runs after all Awake/OnEnable complete (Unity order).
-    // This is where TextProButton3D picks its text, MainMenuEnvLogic selects
-    // the zone, and UIMasterController re-binds UI to the canvas.
-    if let Err(e) = rt.run_start(&report.behaviours) {
+    if let Err(e) = rt.dispatch_message(&report.enabled_behaviours, "OnEnable") {
+        let _ = proxy.send_event(LoadEvent::Progress(format!("scripts OnEnable: {e}")));
+    }
+    // Start runs after all initial Awake/OnEnable calls. This is where
+    // TextProButton3D picks its text, MainMenuEnvLogic selects the zone, and
+    // UIMasterController re-binds UI to the canvas.
+    if let Err(e) = rt.dispatch_message(&report.enabled_behaviours, "Start") {
         let _ = proxy.send_event(LoadEvent::Progress(format!("scripts Start: {e}")));
     }
     let effects = rt.take_effects();
@@ -1127,11 +1201,30 @@ impl UiTextures {
     }
 }
 
+fn return_scene_destination(phase: &Phase) -> Option<(&'static str, Phase)> {
+    can_return_to_menu(phase).then_some(("kspMainMenu.unity", Phase::MainMenu))
+}
+
+fn can_return_to_menu(phase: &Phase) -> bool {
+    matches!(phase, Phase::Settings | Phase::Credits | Phase::SpaceCenter)
+}
+
+fn menu_scene_destination(name: &str) -> Option<(&'static str, Phase)> {
+    match name {
+        "Settings" => Some(("kspsettings.unity", Phase::Settings)),
+        "Credits" => Some(("kspcredits.unity", Phase::Credits)),
+        _ => None,
+    }
+}
+
 impl App {
     fn return_to_menu(&mut self) {
-        if !matches!(self.phase, Phase::Settings | Phase::Credits) || self.navigation_pending {
+        if self.navigation_pending {
             return;
         }
+        let Some((scene_name, phase)) = return_scene_destination(&self.phase) else {
+            return;
+        };
         let Some(proxy) = self.proxy.clone() else {
             return;
         };
@@ -1142,13 +1235,12 @@ impl App {
             let result = (|| -> Result<LoadedScene, String> {
                 let root = ksp_assets::install_root().ok_or("KSP install root not found")?;
                 let index = index.ok_or("GUID index is not ready")?;
-                LoadedScene::load(root.as_path(), "kspMainMenu.unity", &index, &load_proxy)
+                LoadedScene::load(root.as_path(), scene_name, &index, &load_proxy)
                     .map_err(|error| error.to_string())
             })();
             match result {
                 Ok(scene) => {
-                    let _ =
-                        load_proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(scene)));
+                    let _ = load_proxy.send_event(LoadEvent::Ready(phase, Box::new(scene)));
                 }
                 Err(error) => {
                     let _ = load_proxy.send_event(LoadEvent::NavigationFailed(format!(
@@ -1291,14 +1383,11 @@ impl ApplicationHandler<LoadEvent> for App {
                     match button.name.as_str() {
                         "Settings" | "Credits" => {
                             if !self.navigation_pending
+                                && let Some((scene_name, phase)) =
+                                    menu_scene_destination(&button.name)
                                 && let Some(proxy) = self.proxy.clone()
                             {
                                 self.navigation_pending = true;
-                                let (scene_name, phase) = if button.name == "Settings" {
-                                    ("kspsettings.unity", Phase::Settings)
-                                } else {
-                                    ("kspcredits.unity", Phase::Credits)
-                                };
                                 let button_name = button.name.clone();
                                 let _ = proxy.send_event(LoadEvent::Progress(format!(
                                     "Main menu: loading {button_name}"
@@ -1356,11 +1445,52 @@ impl ApplicationHandler<LoadEvent> for App {
                                 let _ = animation.graph.set_active(stage_two, to_game_modes);
                             }
                         }
-                        "New Game" | "Continue Game" => {
-                            self.status_message = Some(format!(
-                                "{} is unavailable: save selection and game creation are not implemented yet.",
-                                button.name
-                            ));
+                        "New Game" => {
+                            if !self.navigation_pending
+                                && let Some(proxy) = self.proxy.clone()
+                            {
+                                self.navigation_pending = true;
+                                let button_name = button.name.clone();
+                                let _ = proxy.send_event(LoadEvent::Progress(
+                                    "Main menu: loading original spaceCenter scene".into(),
+                                ));
+                                let load_proxy = proxy.clone();
+                                let index = GUID_INDEX.get().cloned();
+                                std::thread::spawn(move || {
+                                    let result = (|| -> Result<LoadedScene, String> {
+                                        let root = ksp_assets::install_root()
+                                            .ok_or("KSP install root not found")?;
+                                        let index = index.ok_or("GUID index is not ready")?;
+                                        LoadedScene::load(
+                                            root.as_path(),
+                                            "spaceCenter.unity",
+                                            &index,
+                                            &load_proxy,
+                                        )
+                                        .map_err(|error| error.to_string())
+                                    })();
+                                    match result {
+                                        Ok(scene) => {
+                                            let _ = load_proxy.send_event(LoadEvent::Ready(
+                                                Phase::SpaceCenter,
+                                                Box::new(scene),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            let _ =
+                                                load_proxy.send_event(LoadEvent::NavigationFailed(
+                                                    format!("{button_name} unavailable: {error}"),
+                                                ));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        "Continue Game" => {
+                            self.status_message = Some(
+                                "Continue Game is unavailable: save selection is not implemented yet."
+                                    .into(),
+                            );
                         }
                         other => {
                             self.status_message =
@@ -1696,7 +1826,10 @@ impl ApplicationHandler<LoadEvent> for App {
 mod tests {
     #[allow(unused_imports)]
     use super::runtime::ScriptRuntime;
-    use super::{select_menu_environment, stage};
+    use super::{
+        Phase, can_return_to_menu, menu_scene_destination, return_scene_destination,
+        select_menu_environment, stage,
+    };
     use ksp_assets::{
         scene_graph::SceneGraph,
         unity::{self, Scene},
@@ -1745,6 +1878,20 @@ mod tests {
                 "{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}"
             );
         }
+    }
+
+    #[test]
+    fn original_credits_menu_route_and_escape_return_are_reachable() {
+        let (scene_name, phase) = menu_scene_destination("Credits").unwrap();
+        assert_eq!(scene_name, "kspcredits.unity");
+        assert_eq!(phase, Phase::Credits);
+        assert!(can_return_to_menu(&phase));
+
+        let (return_scene, return_phase) = return_scene_destination(&phase).unwrap();
+        assert_eq!(return_scene, "kspMainMenu.unity");
+        assert_eq!(return_phase, Phase::MainMenu);
+        assert!(return_scene_destination(&return_phase).is_none());
+        assert_eq!(menu_scene_destination("made-up").map(|route| route.0), None);
     }
 
     #[test]

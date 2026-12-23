@@ -174,28 +174,28 @@ fn rasterize(
                 pos: [x0, y0, 0.0],
                 uv: [
                     origin_x as f32 / width as f32,
-                    1.0 - origin_y as f32 / height as f32,
+                    (origin_y + metrics.height as i32) as f32 / height as f32,
                 ],
             },
             Vertex {
                 pos: [x1, y0, 0.0],
                 uv: [
                     (origin_x + metrics.width as i32) as f32 / width as f32,
-                    1.0 - origin_y as f32 / height as f32,
+                    (origin_y + metrics.height as i32) as f32 / height as f32,
                 ],
             },
             Vertex {
                 pos: [x1, y1, 0.0],
                 uv: [
                     (origin_x + metrics.width as i32) as f32 / width as f32,
-                    1.0 - (origin_y + metrics.height as i32) as f32 / height as f32,
+                    origin_y as f32 / height as f32,
                 ],
             },
             Vertex {
                 pos: [x0, y1, 0.0],
                 uv: [
                     origin_x as f32 / width as f32,
-                    1.0 - (origin_y + metrics.height as i32) as f32 / height as f32,
+                    origin_y as f32 / height as f32,
                 ],
             },
         ]);
@@ -217,6 +217,24 @@ fn load_font(path: &Path) -> Result<Font, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Font::from_bytes(bytes, FontSettings::default())
         .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Load and rasterize the original KSP credits scene using its serialized TextMesh
+/// components and font assets for the client's scene transition loop.
+pub fn load_original(assets_root: &Path) -> Result<CreditsScene, String> {
+    let scene_path = assets_root.join("_Scenes/kspcredits.unity");
+    let source = std::fs::read_to_string(&scene_path)
+        .map_err(|error| format!("{}: {error}", scene_path.display()))?;
+    let scene = Scene::from_documents(
+        ksp_assets::unity::parse_as(&source, "kspcredits.unity")
+            .map_err(|error| format!("{}: {error}", scene_path.display()))?,
+    )
+    .map_err(|error| format!("{}: {error}", scene_path.display()))?;
+    let graph = SceneGraph::from_scene(&scene)
+        .map_err(|error| format!("{}: {error}", scene_path.display()))?;
+    let index = GuidIndex::scan(assets_root)
+        .map_err(|error| format!("{}: {error}", assets_root.display()))?;
+    load(&scene, &graph, &index)
 }
 
 /// Parse original scene TextMesh documents, resolve their serialized font GUIDs,
@@ -256,4 +274,75 @@ pub fn load(scene: &Scene, graph: &SceneGraph, index: &GuidIndex) -> Result<Cred
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_top_down_glyph_uvs(text: &str) {
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
+        let path = root.join("Assets/Font/calibri.ttf");
+        if !path.is_file() {
+            return;
+        }
+        let font = load_font(&path).unwrap();
+        let item = LegacyTextMesh {
+            component_id: 1,
+            game_object_id: 2,
+            text: text.into(),
+            font_file_id: 1,
+            font_guid: String::new(),
+            font_size: 32,
+            character_size: 1.0,
+            line_spacing: 1.0,
+            anchor: TextAnchor::LowerLeft,
+            alignment: TextAlignment::Left,
+            color: [1.0; 4],
+            rich_text: false,
+            world_matrix: ksp_assets::scene_graph::matrix(
+                [3.0, 4.0, 5.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+            ),
+            active_in_hierarchy: true,
+        };
+        let glyphs = layout(&item, &font);
+        let (_, _, _, top) = bounds(
+            &glyphs,
+            &font,
+            item.font_size as f32,
+            item.anchor,
+            item.alignment,
+        );
+        let (vertices, _, texture) = rasterize(&item, &font).unwrap();
+        let visible = glyphs
+            .iter()
+            .filter(|glyph| glyph.metrics.width > 0 && glyph.metrics.height > 0);
+        assert!(!vertices.is_empty());
+        for (quad, glyph) in vertices.chunks_exact(4).zip(visible) {
+            let metrics = glyph.metrics;
+            let row = (top - glyph.y - metrics.ymin as f32 - metrics.height as f32).round();
+            let top_v = row / texture.height as f32;
+            let bottom_v = (row + metrics.height as f32) / texture.height as f32;
+            assert_eq!(quad[0].uv[1], bottom_v);
+            assert_eq!(quad[1].uv[1], bottom_v);
+            assert_eq!(quad[2].uv[1], top_v);
+            assert_eq!(quad[3].uv[1], top_v);
+            assert!(quad[2].pos[1] > quad[0].pos[1]);
+            assert!(quad[2].uv[1] < quad[0].uv[1]);
+        }
+    }
+
+    #[test]
+    fn unequal_height_glyphs_sample_their_own_top_down_rows() {
+        assert_top_down_glyph_uvs("Fg");
+    }
+
+    #[test]
+    fn multiline_glyphs_do_not_reflect_their_atlas_regions() {
+        assert_top_down_glyph_uvs("Fg\njq");
+    }
 }

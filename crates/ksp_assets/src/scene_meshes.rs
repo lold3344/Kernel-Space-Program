@@ -356,14 +356,47 @@ mod tests {
             assert_eq!(material.transparent, transparent, "{name}");
         }
         let eyes = meshes
-            .materials
+            .instances
             .iter()
-            .find(|m| m.material.name == "mat_eyes01")
-            .unwrap();
+            .flat_map(|instance| instance.submesh_materials.iter())
+            .flatten()
+            .map(|&material_id| &meshes.materials[material_id])
+            .find(|material| material.material.name == "mat_eyes01_5")
+            .expect("OrbitScene renderer material reference should load mat_eyes01_5");
         assert_eq!(
-            meshes.textures[eyes.diffuse_texture.unwrap()].rgba,
+            meshes.textures[eyes.diffuse_texture.expect("eye diffuse texture")].rgba,
             [29, 29, 29, 255]
         );
+    }
+
+    #[test]
+    fn missing_material_reference_is_reported_without_loading_a_material() {
+        let reference = AssetRef {
+            file_id: 2100000,
+            guid: Some("00000000000000000000000000000000".to_owned()),
+        };
+        let mut output = SceneMeshes::default();
+        let mut materials = HashMap::new();
+        let mut textures = HashMap::new();
+        let mut tinted = HashMap::new();
+
+        let error = load_material(
+            &reference,
+            42,
+            &GuidIndex::default(),
+            &mut output,
+            &mut materials,
+            &mut textures,
+            &mut tinted,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "unknown material GUID 00000000000000000000000000000000"
+        );
+        assert!(output.materials.is_empty());
+        assert!(output.textures.is_empty());
     }
 
     #[test]

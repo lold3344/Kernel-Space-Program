@@ -965,10 +965,17 @@ m_margin: {x: 1, y: 2, z: 3, w: 4}
         close(geometry.vertices[1].pos[1], 8.5);
         close(geometry.vertices[0].pos[1], 0.5);
         close(geometry.vertices[4].pos[1], -1.5);
-        close(geometry.vertices[1].uv[1], 4.5 / 64.0);
-        close(geometry.vertices[0].uv[1], 12.5 / 64.0);
+        // The four corners must keep glyph top/left mapped to PNG's first
+        // atlas row/column; a flip here turns otherwise-correct glyphs over.
         close(geometry.vertices[1].uv[0], 3.5 / 64.0);
-        assert!(geometry.vertices[1].uv[1] < geometry.vertices[0].uv[1]);
+        close(geometry.vertices[1].uv[1], 4.5 / 64.0);
+        close(geometry.vertices[2].uv[0], 8.5 / 64.0);
+        close(geometry.vertices[2].uv[1], 4.5 / 64.0);
+        close(geometry.vertices[0].uv[0], 3.5 / 64.0);
+        close(geometry.vertices[0].uv[1], 12.5 / 64.0);
+        close(geometry.vertices[3].uv[0], 8.5 / 64.0);
+        close(geometry.vertices[3].uv[1], 12.5 / 64.0);
+        assert!(geometry.vertices[1].pos[1] > geometry.vertices[0].pos[1]);
     }
 
     #[test]

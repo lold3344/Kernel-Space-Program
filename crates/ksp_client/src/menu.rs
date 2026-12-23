@@ -162,7 +162,7 @@ impl Menu {
     #[allow(dead_code)]
     pub fn advance(&mut self, dt: f64, cameras: &mut [Camera]) {
         let dt = if dt.is_finite() {
-            dt.clamp(0.0, 0.04)
+            dt.clamp(0.0, self.speed * 10.0)
         } else {
             0.0
         };
@@ -234,4 +234,109 @@ fn product([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
 fn normalize(q: [f64; 4]) -> [f64; 4] {
     let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
     q.map(|v| v / norm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_menu() -> Menu {
+        Menu {
+            camera: 1,
+            area: 2,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            target: [10.0, -4.0, 2.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            target_rotation: [0.0, 0.0, 0.0, 1.0],
+            speed: 0.6,
+            near_sq: 1.0,
+            far_sq: 4.0,
+            faded_objects: Default::default(),
+            stage_targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn huge_elapsed_time_is_capped_before_smooth_damp_overflows() {
+        let mut huge_dt = test_menu();
+        let mut capped_dt = test_menu();
+        let huge_dt_seconds = f64::MAX;
+        let mut huge_dt_cameras = vec![Camera {
+            component_id: 1,
+            transform_id: 2,
+            enabled: true,
+            active_in_hierarchy: true,
+            orthographic: false,
+            orthographic_size: 5.0,
+            field_of_view_degrees: 60.0,
+            near: 0.1,
+            far: 1000.0,
+            depth: 0.0,
+            culling_mask: u32::MAX,
+            clear_flags: 1,
+            background_color: [0.0; 4],
+            world_matrix: ksp_assets::scene_graph::matrix(
+                huge_dt.position,
+                huge_dt.rotation,
+                [1.0; 3],
+            ),
+        }];
+        let mut capped_dt_cameras = huge_dt_cameras.clone();
+
+        huge_dt.advance(huge_dt_seconds, &mut huge_dt_cameras);
+        capped_dt.advance(capped_dt.speed * 10.0, &mut capped_dt_cameras);
+
+        assert_eq!(huge_dt.position, capped_dt.position);
+        assert_eq!(huge_dt.velocity, capped_dt.velocity);
+        assert!(huge_dt.position.iter().all(|value| value.is_finite()));
+        assert!(
+            huge_dt_cameras[0]
+                .world_matrix
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        );
+    }
+
+    #[test]
+    fn original_scene_camera_chase_uses_elapsed_time_after_a_slow_frame() {
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
+        let scene_path = root.join("Assets/_Scenes/kspMainMenu.unity");
+        let Ok(scene_text) = std::fs::read_to_string(scene_path) else {
+            return;
+        };
+        let recovery_path = ksp_assets::recovered_menu_data();
+        let Some(recovery_path) = recovery_path else {
+            return;
+        };
+        let recovery = crate::tmp::read(&recovery_path).unwrap();
+        let scene = Scene::from_documents(ksp_assets::unity::parse(&scene_text).unwrap()).unwrap();
+        let mut graph = SceneGraph::from_scene(&scene).unwrap();
+        let mut menu = Menu::read(&recovery, &scene, &mut graph).unwrap();
+        let initial = menu.position;
+        let mut cameras = graph.cameras(&scene).unwrap();
+
+        menu.advance(0.1, &mut cameras);
+
+        let moved = (0..3)
+            .map(|axis| (menu.position[axis] - initial[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(moved > 0.0);
+        assert!((menu.speed - 0.6).abs() < 1e-5);
+        let mut capped = Menu {
+            position: initial,
+            velocity: [0.0; 3],
+            ..menu
+        };
+        capped.advance(0.04, &mut cameras);
+        let capped_moved = (0..3)
+            .map(|axis| (capped.position[axis] - initial[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(moved > capped_moved);
+    }
 }

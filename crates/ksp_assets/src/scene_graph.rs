@@ -147,15 +147,21 @@ impl SceneGraph {
                 children.entry(parent).or_default().push(index);
             }
         }
-        let parent_active = match self.nodes[root].parent {
-            Some(id) => {
-                self.nodes[*ids
-                    .get(&id)
-                    .ok_or_else(|| format!("dangling parent {id}"))?]
-                .active_in_hierarchy
+        let mut ancestors = HashSet::new();
+        let mut parent = self.nodes[root].parent;
+        while let Some(id) = parent {
+            let index = *ids
+                .get(&id)
+                .ok_or_else(|| format!("dangling parent {id}"))?;
+            if !ancestors.insert(index) {
+                return Err(format!("transform cycle at {id}"));
             }
-            None => true,
-        };
+            parent = self.nodes[index].parent;
+        }
+        let parent_active = self.nodes[root]
+            .parent
+            .map(|id| self.nodes[ids[&id]].active_in_hierarchy)
+            .unwrap_or(true);
         // Validate the subtree before changing any state, including in publicly modified graphs.
         let mut order = Vec::new();
         let mut stack = vec![root];
@@ -672,6 +678,48 @@ mod tests {
     }
 
     #[test]
+    fn set_active_rejects_cycle_in_parent_ancestry_without_changes() {
+        let text = object(1, 2, 1, "")
+            + &transform(
+                2,
+                1,
+                0,
+                4,
+                "Transform",
+                "{x: 0, y: 0, z: 0}",
+                "{x: 1, y: 1, z: 1}",
+                "",
+            )
+            + &object(3, 4, 1, "")
+            + &transform(
+                4,
+                3,
+                2,
+                4,
+                "Transform",
+                "{x: 0, y: 0, z: 0}",
+                "{x: 1, y: 1, z: 1}",
+                "",
+            );
+        let mut g = graph(&text).unwrap();
+        g.nodes[0].parent = Some(4);
+        let active_before: Vec<_> = g
+            .nodes
+            .iter()
+            .map(|node| (node.active_self, node.active_in_hierarchy))
+            .collect();
+
+        assert!(g.set_active(1, false).unwrap_err().contains("cycle"));
+        assert_eq!(
+            g.nodes
+                .iter()
+                .map(|node| (node.active_self, node.active_in_hierarchy))
+                .collect::<Vec<_>>(),
+            active_before
+        );
+    }
+
+    #[test]
     fn set_active_reports_errors_without_changes() {
         let mut text = object(1, 2, 1, "");
         text += &transform(
@@ -864,5 +912,68 @@ mod tests {
         assert!((m[0][3] - 2.0).abs() < 1e-12);
         assert!((m[0][1] + 2.0).abs() < 1e-12);
         assert!((m[1][0] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unity_quaternion_axes_preserve_xyz_rotation_signs() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let cases = [
+            ([half, 0.0, 0.0, half], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, half, 0.0, half], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, half, half], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ];
+        for (rotation, input, expected) in cases {
+            let m = matrix([0.0; 3], rotation, [1.0; 3]);
+            let actual = std::array::from_fn::<_, 3, _>(|row| {
+                (0..3)
+                    .map(|column| m[row][column] * input[column])
+                    .sum::<f64>()
+            });
+            for axis in 0..3 {
+                assert!((actual[axis] - expected[axis]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn world_matrix_applies_parent_rotation_and_scale_to_local_position() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let mut text = object(1, 2, 1, "")
+            + &transform(
+                2,
+                1,
+                0,
+                4,
+                "Transform",
+                "{x: 10, y: 20, z: 30}",
+                "{x: 2, y: 3, z: 4}",
+                "",
+            );
+        text = text.replace(
+            "m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}",
+            &format!("m_LocalRotation: {{x: 0, y: {half}, z: 0, w: {half}}}"),
+        );
+        text += &object(3, 4, 1, "");
+        text += &transform(
+            4,
+            3,
+            2,
+            4,
+            "Transform",
+            "{x: 1, y: 2, z: 3}",
+            "{x: 1, y: 1, z: 1}",
+            "",
+        );
+
+        let graph = graph(&text).unwrap();
+        let child = graph
+            .nodes
+            .iter()
+            .find(|node| node.transform_id == 4)
+            .unwrap();
+        let world_position = std::array::from_fn::<_, 3, _>(|axis| child.world_matrix[axis][3]);
+        for (actual, expected) in world_position.into_iter().zip([22.0, 26.0, 28.0]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
     }
 }

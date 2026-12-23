@@ -105,16 +105,14 @@ pub fn elements_from_state_vectors(
     if !h.is_finite() || !p.is_finite() || p <= 0.0 || !energy.is_finite() || !e.is_finite() {
         return Err(OrbitError::NumericalOverflow);
     }
-    // Classify by eccentricity, not by energy == 0.0 (a measure-zero event for
-    // f64). Near-parabolic orbits (|e - 1| < eps) report an infinite semi-major
-    // axis instead of a giant meaningless number.
-    let parabolic = (e - 1.0).abs() < 1e-9;
-    let a = if parabolic || energy == 0.0 {
+    // A finite, nonzero specific energy defines a finite semi-major axis even
+    // for near-parabolic trajectories. Only zero energy is parabolic.
+    let a = if energy == 0.0 {
         f64::INFINITY
     } else {
         -mu / (2.0 * energy)
     };
-    if !parabolic && energy != 0.0 && !a.is_finite() {
+    if energy != 0.0 && !a.is_finite() {
         return Err(OrbitError::NumericalOverflow);
     }
     let node = [-hhat[1], hhat[0], 0.0];
@@ -189,6 +187,24 @@ mod tests {
         close(o.eccentricity, 1.0);
         assert!(o.semi_major_axis.is_infinite());
     }
+    #[test]
+    fn near_parabolic_nonzero_energy_keeps_finite_semimajor_axis() {
+        let epsilon = 1e-10_f64;
+        let bound =
+            elements_from_state_vectors([1.0, 0.0, 0.0], [0.0, (2.0 - epsilon).sqrt(), 0.0], 1.0)
+                .unwrap();
+        assert!(bound.eccentricity < 1.0);
+        assert!(bound.semi_major_axis.is_finite());
+        assert!(bound.semi_major_axis > 1e9);
+
+        let unbound =
+            elements_from_state_vectors([1.0, 0.0, 0.0], [0.0, (2.0 + epsilon).sqrt(), 0.0], 1.0)
+                .unwrap();
+        assert!(unbound.eccentricity > 1.0);
+        assert!(unbound.semi_major_axis.is_finite());
+        assert!(unbound.semi_major_axis < -1e9);
+    }
+
     #[test]
     fn rejects_invalid_and_radial() {
         assert_eq!(

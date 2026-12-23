@@ -246,12 +246,11 @@ pub fn reversed_z_perspective(
     let y = 1.0 / (fov_y_radians * 0.5).tan();
     let a = near / (far - near);
     let b = near * (far / (far - near));
-    // Vulkan clip-space has Y pointing down; negate the Y row so the scene is
-    // not upside down (the overlay path already flips manually, the 3D path
-    // must not rely on the caller to compensate).
+    // WindowDevice's negative-height viewport maps positive NDC Y toward the
+    // top of the framebuffer, so projection Y remains positive.
     let matrix = [
         [y / aspect, 0.0, 0.0, 0.0],
-        [0.0, -y, 0.0, 0.0],
+        [0.0, y, 0.0, 0.0],
         [0.0, 0.0, a, -1.0],
         [0.0, 0.0, b, 0.0],
     ];
@@ -335,8 +334,10 @@ mod tests {
         close(depth(-100.0), 0.0);
         assert!(depth(-1.0) > depth(-10.0));
         close(m[0][0], 0.5);
-        // Y is negated for Vulkan clip-space.
-        close(m[1][1], -1.0);
+        // The negative-height viewport performs the Y flip.
+        close(m[1][1], 1.0);
+        let ndc_y = m[1][1] * 0.5;
+        close(100.0 * (1.0 - ndc_y) * 0.5, 25.0);
     }
     #[test]
     fn orthographic_signed_clip_planes() {
@@ -364,7 +365,10 @@ mod tests {
         close(depth(-0.3), 1.0);
         close(depth(-1000.0), 0.0);
         close(m[0][0], 0.5);
+        // Both projections use the same negative-height viewport convention.
         close(m[1][1], 1.0);
+        let ndc_y = m[1][1] * 0.5;
+        close(100.0 * (1.0 - ndc_y) * 0.5, 25.0);
         assert!(reversed_z_orthographic(0.0, 1.0, 0.3, 1000.0).is_none());
         assert!(reversed_z_orthographic(1.0, f32::NAN, 0.3, 1000.0).is_none());
     }

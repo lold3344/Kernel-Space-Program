@@ -118,15 +118,34 @@ pub fn parse_as(input: &str, _file_name: &str) -> Result<Vec<Document>, String> 
                 .find_map(|key| trimmed.strip_prefix(key));
             if header.is_some_and(|(class_id, _, _)| class_id == 43)
                 && let Some(value) = buffer
-                && !value.trim().is_empty()
-                && value.trim().bytes().all(|b| b.is_ascii_hexdigit())
             {
-                let offset = line.len() - value.len();
-                body.push_str(&line[..offset]);
-                body.push(' ');
-                body.push('\'');
-                body.push_str(value.trim());
-                body.push('\'');
+                let scalar = value.trim();
+                let comment = scalar
+                    .char_indices()
+                    .find(|(index, ch)| {
+                        *ch == '#'
+                            && *index > 0
+                            && scalar[..*index]
+                                .chars()
+                                .last()
+                                .is_some_and(char::is_whitespace)
+                    })
+                    .map(|(index, _)| index);
+                let hex = comment.map_or(scalar, |index| scalar[..index].trim_end());
+                if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let offset = line.len() - value.len();
+                    body.push_str(&line[..offset]);
+                    body.push(' ');
+                    body.push('\'');
+                    body.push_str(hex);
+                    body.push('\'');
+                    if let Some(index) = comment {
+                        body.push(' ');
+                        body.push_str(&scalar[index..]);
+                    }
+                } else {
+                    body.push_str(line);
+                }
             } else {
                 body.push_str(line);
             }
@@ -201,6 +220,17 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn preserves_hex_mesh_buffers_with_trailing_yaml_comments() {
+        let docs =
+            parse("--- !u!43 &43\nMesh:\n  m_IndexBuffer: 000001000200 # serialized indices\n")
+                .unwrap();
+        assert_eq!(
+            docs[0].data["Mesh"]["m_IndexBuffer"].as_str(),
+            Some("000001000200")
+        );
+    }
+
     #[test]
     fn accepts_bom_before_directives_or_document_header() {
         for prefix in ["", "%YAML 1.1\r\n%TAG !u! tag:unity3d.com,2011:\r\n"] {

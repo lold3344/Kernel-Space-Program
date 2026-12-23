@@ -9,6 +9,7 @@ pub mod mesh;
 pub mod prefab;
 pub mod scene_graph;
 pub mod scene_meshes;
+pub mod space_center;
 pub mod texture;
 pub mod ui;
 pub mod unity;

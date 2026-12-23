@@ -65,10 +65,15 @@ fn compile_shader(stage: naga::ShaderStage, entry: &str) -> Result<Vec<u32>, Str
     )
     .validate(&module)
     .map_err(|e| e.to_string())?;
+    let mut options = naga::back::spv::Options::default();
+    // Projection is Y-up; the negative-height viewport already flips Y for Vulkan.
+    options
+        .flags
+        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
     naga::back::spv::write_vec(
         &module,
         &info,
-        &naga::back::spv::Options::default(),
+        &options,
         Some(&naga::back::spv::PipelineOptions {
             shader_stage: stage,
             entry_point: entry.to_owned(),
@@ -839,6 +844,8 @@ impl Drop for Scene {
 
 #[cfg(test)]
 mod tests {
+    use super::{SHADER, Vertex};
+
     #[test]
     fn shader_stages_compile() {
         for (stage, entry) in [
@@ -847,5 +854,73 @@ mod tests {
         ] {
             assert_eq!(super::compile_shader(stage, entry).unwrap()[0], 0x0723_0203);
         }
+    }
+
+    #[test]
+    fn scene_spirv_does_not_flip_y_before_negative_height_viewport() {
+        let spirv = super::compile_shader(naga::ShaderStage::Vertex, "vs_main").unwrap();
+        let mut offset = 5;
+        while offset < spirv.len() {
+            let instruction = spirv[offset];
+            let word_count = (instruction >> 16) as usize;
+            assert!(word_count > 0 && offset + word_count <= spirv.len());
+            // OpFNegate would introduce a second Y flip after the MVP transform.
+            assert_ne!(instruction & 0xffff, 127, "unexpected SPIR-V OpFNegate");
+            offset += word_count;
+        }
+        assert_eq!(offset, spirv.len());
+    }
+
+    #[test]
+    fn vertex_layout_preserves_tmp_uv_at_location_one() {
+        let vertex = Vertex {
+            pos: [1.0, 2.0, 3.0],
+            uv: [0.25, 0.75],
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&vertex as *const Vertex).cast::<u8>(),
+                std::mem::size_of::<Vertex>(),
+            )
+        };
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&1.0f32.to_ne_bytes());
+        expected.extend_from_slice(&2.0f32.to_ne_bytes());
+        expected.extend_from_slice(&3.0f32.to_ne_bytes());
+        expected.extend_from_slice(&0.25f32.to_ne_bytes());
+        expected.extend_from_slice(&0.75f32.to_ne_bytes());
+
+        assert_eq!(std::mem::size_of::<Vertex>(), 20);
+        assert_eq!(std::mem::offset_of!(Vertex, pos), 0);
+        assert_eq!(std::mem::offset_of!(Vertex, uv), 12);
+        assert_eq!(bytes, expected);
+
+        let module = naga::front::wgsl::parse_str(SHADER).unwrap();
+        let vertex_stage = module
+            .entry_points
+            .iter()
+            .find(|entry| entry.name == "vs_main")
+            .unwrap();
+        let uv_input = vertex_stage
+            .function
+            .arguments
+            .iter()
+            .find(|argument| {
+                matches!(
+                    argument.binding,
+                    Some(naga::Binding::Location { location: 1, .. })
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            module.types[uv_input.ty].inner,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Bi,
+                scalar: naga::Scalar {
+                    kind: naga::ScalarKind::Float,
+                    width: 4
+                },
+            }
+        ));
     }
 }
