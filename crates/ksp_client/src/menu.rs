@@ -222,7 +222,7 @@ impl Menu {
     }
 }
 
-fn product([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
+pub(crate) fn product([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
     [
         w * a + x * d + y * c - z * b,
         w * b - x * c + y * d + z * a,
@@ -231,7 +231,7 @@ fn product([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-fn normalize(q: [f64; 4]) -> [f64; 4] {
+pub(crate) fn normalize(q: [f64; 4]) -> [f64; 4] {
     let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
     q.map(|v| v / norm)
 }

@@ -7,6 +7,75 @@ use crate::unity::{self, Document, Scene};
 use std::collections::{HashMap, HashSet};
 use yaml_rust2::Yaml;
 
+/// Materialize active UICanvasPrefabSpawner entries for the normal expansion pass.
+/// The serialized pointer targets the canvas wrapper, not a Transform or prefab root.
+pub fn with_canvas_spawners(
+    scene: &Scene,
+    index: &crate::guid::GuidIndex,
+) -> Result<Scene, String> {
+    const SPAWNER: &str = "12d56374c58c597be8a681c25cc4dc41";
+    let graph = crate::scene_graph::SceneGraph::from_scene(scene)?;
+    let mut docs = scene.documents().to_vec();
+    let mut next = i64::MAX;
+    for doc in scene.documents().iter().filter(|d| d.class_id == 114) {
+        let data = &doc.data["MonoBehaviour"];
+        if data["m_Script"]["guid"].as_str() != Some(SPAWNER)
+            || data["m_Enabled"].as_i64() == Some(0)
+        {
+            continue;
+        }
+        let owner = data["m_GameObject"]["fileID"]
+            .as_i64()
+            .ok_or("canvas spawner missing owner")?;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.game_object_id == owner)
+            .ok_or("canvas spawner missing transform")?;
+        if !node.active_in_hierarchy {
+            continue;
+        }
+        let parent = node.transform_id;
+        for item in data["prefabs"]
+            .as_vec()
+            .ok_or("canvas spawner missing prefabs")?
+        {
+            let target = &item["prefab"];
+            let guid = target["guid"]
+                .as_str()
+                .ok_or("canvas prefab missing GUID")?;
+            let id = target["fileID"]
+                .as_i64()
+                .ok_or("canvas prefab missing fileID")?;
+            let path = index
+                .resolve(guid)
+                .ok_or_else(|| format!("unresolved canvas prefab {guid}"))?;
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let prefab = Scene::from_documents(unity::parse(&text)?)?;
+            let wrapper = prefab
+                .document(id)
+                .filter(|d| d.class_id == 114)
+                .ok_or_else(|| format!("{guid}: missing canvas wrapper {id}"))?;
+            let canvas = &wrapper.data["MonoBehaviour"]["canvas"];
+            if !canvas["guid"].is_badvalue()
+                || !canvas["fileID"]
+                    .as_i64()
+                    .and_then(|id| prefab.document(id))
+                    .is_some_and(|d| d.class_id == 223)
+            {
+                return Err(format!("{guid}: wrapper {id} missing local Canvas"));
+            }
+            while scene.document(next).is_some() {
+                next -= 1;
+            }
+            docs.extend(unity::parse(&format!("--- !u!1001 &{next}\nPrefabInstance:\n  m_SourcePrefab: {{fileID: 100100000, guid: {guid}, type: 3}}\n  m_Modification:\n    m_TransformParent: {{fileID: {parent}}}\n    m_Modifications: []\n"))?);
+            next -= 1;
+        }
+    }
+    Scene::from_documents(docs)
+}
+
 /// Expand prefab instances. Use the returned scene for both `SceneGraph::from_scene`
 /// and subsequent graph lookups (including `SceneGraph::cameras`).
 pub fn expand<F>(scene: &Scene, mut resolve: F) -> Result<Scene, String>

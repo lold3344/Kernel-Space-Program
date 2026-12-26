@@ -44,81 +44,57 @@ struct Glyph {
 fn layout(text: &LegacyTextMesh, font: &Font) -> Vec<Glyph> {
     let px = text.font_size as f32;
     let mut result = Vec::new();
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut previous = None;
-    for key in text.text.chars() {
-        if key == '\n' {
-            x = 0.0;
-            y -= px * text.line_spacing;
-            previous = None;
-            continue;
+    let alignment = match text.alignment {
+        TextAlignment::Left => 0.0,
+        TextAlignment::Center => 0.5,
+        TextAlignment::Right => 1.0,
+    };
+    for (line_number, line) in text.text.split('\n').enumerate() {
+        let start = result.len();
+        let baseline = -(line_number as f32) * px * text.line_spacing;
+        let mut pen = 0.0;
+        let mut previous = None;
+        for key in line.chars().filter(|&key| key != '\r') {
+            if key == '\t' {
+                pen += font.metrics(' ', px).advance_width * 4.0;
+                previous = None;
+                continue;
+            }
+            if let Some(old) = previous {
+                pen += font.horizontal_kern(old, key, px).unwrap_or(0.0);
+            }
+            let metrics = font.metrics(key, px);
+            if metrics.width > 0 && metrics.height > 0 {
+                result.push(Glyph {
+                    key,
+                    x: pen + metrics.xmin as f32,
+                    y: baseline + metrics.ymin as f32,
+                    metrics,
+                });
+            }
+            pen += metrics.advance_width;
+            previous = Some(key);
         }
-        if key == '\r' {
-            continue;
+        for glyph in &mut result[start..] {
+            glyph.x -= pen * alignment;
         }
-        if key == '\t' {
-            x += font.metrics(' ', px).advance_width * 4.0;
-            previous = None;
-            continue;
-        }
-        if let Some(old) = previous {
-            x += font.horizontal_kern(old, key, px).unwrap_or(0.0);
-        }
-        let metrics = font.metrics(key, px);
-        result.push(Glyph { key, x, y, metrics });
-        x += metrics.advance_width;
-        previous = Some(key);
     }
     result
 }
 
-fn bounds(
-    glyphs: &[Glyph],
-    font: &Font,
-    px: f32,
-    anchor: TextAnchor,
-    alignment: TextAlignment,
-) -> (f32, f32, f32, f32) {
-    let mut min_x = 0.0f32;
-    let mut max_x = 0.0f32;
-    let mut min_y = 0.0f32;
-    let mut max_y = font.metrics('M', px).height as f32;
-    let mut line_x = 0.0f32;
+fn bounds(glyphs: &[Glyph]) -> (f32, f32, f32, f32) {
+    let Some(first) = glyphs.first() else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
+    let (mut left, mut right) = (first.x, first.x);
+    let (mut bottom, mut top) = (first.y, first.y);
     for glyph in glyphs {
-        if glyph.key == '\n' {
-            continue;
-        }
-        min_x = min_x.min(glyph.x + glyph.metrics.xmin as f32);
-        max_x = max_x.max(glyph.x + glyph.metrics.xmin as f32 + glyph.metrics.width as f32);
-        min_y = min_y.min(glyph.y + glyph.metrics.ymin as f32);
-        max_y = max_y.max(glyph.y + glyph.metrics.ymin as f32 + glyph.metrics.height as f32);
-        line_x = line_x.max(glyph.x + glyph.metrics.advance_width);
+        left = left.min(glyph.x);
+        right = right.max(glyph.x + glyph.metrics.width as f32);
+        bottom = bottom.min(glyph.y);
+        top = top.max(glyph.y + glyph.metrics.height as f32);
     }
-    let align_shift = match alignment {
-        TextAlignment::Left => 0.0,
-        TextAlignment::Center => -line_x * 0.5,
-        TextAlignment::Right => -line_x,
-    };
-    min_x += align_shift;
-    max_x += align_shift;
-    let (shift_x, shift_y) = match anchor {
-        TextAnchor::UpperLeft => (0.0, -max_y),
-        TextAnchor::UpperCenter => (-(max_x + min_x) * 0.5, -max_y),
-        TextAnchor::UpperRight => (-max_x, -max_y),
-        TextAnchor::MiddleLeft => (0.0, -(max_y + min_y) * 0.5),
-        TextAnchor::MiddleCenter => (-(max_x + min_x) * 0.5, -(max_y + min_y) * 0.5),
-        TextAnchor::MiddleRight => (-max_x, -(max_y + min_y) * 0.5),
-        TextAnchor::LowerLeft => (0.0, -min_y),
-        TextAnchor::LowerCenter => (-(max_x + min_x) * 0.5, -min_y),
-        TextAnchor::LowerRight => (-max_x, -min_y),
-    };
-    (
-        min_x + shift_x,
-        max_x + shift_x,
-        min_y + shift_y,
-        max_y + shift_y,
-    )
+    (left, right, bottom, top)
 }
 
 fn rasterize(
@@ -127,7 +103,19 @@ fn rasterize(
 ) -> Result<(Vec<Vertex>, Vec<u32>, Texture), String> {
     let px = item.font_size as f32;
     let glyphs = layout(item, font);
-    let (left, right, bottom, top) = bounds(&glyphs, font, px, item.anchor, item.alignment);
+    let (left, right, bottom, top) = bounds(&glyphs);
+    // Anchoring moves the whole mesh in local space, never the pixels in its texture.
+    use TextAnchor::*;
+    let anchor_x = match item.anchor {
+        UpperLeft | MiddleLeft | LowerLeft => left,
+        UpperCenter | MiddleCenter | LowerCenter => (left + right) * 0.5,
+        UpperRight | MiddleRight | LowerRight => right,
+    };
+    let anchor_y = match item.anchor {
+        UpperLeft | UpperCenter | UpperRight => top,
+        MiddleLeft | MiddleCenter | MiddleRight => (bottom + top) * 0.5,
+        LowerLeft | LowerCenter | LowerRight => bottom,
+    };
     let scale = item.character_size / px;
     let width = ((right - left).ceil() as u32).max(1);
     let height = ((top - bottom).ceil() as u32).max(1);
@@ -142,61 +130,40 @@ fn rasterize(
     let mut indices = Vec::new();
     for glyph in glyphs {
         let (metrics, bitmap) = font.rasterize(glyph.key, px);
-        if metrics.width == 0 || metrics.height == 0 {
-            continue;
-        }
-        let origin_x = (glyph.x + metrics.xmin as f32 - left).round() as i32;
-        let origin_y = (top - glyph.y - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+        let origin_x = (glyph.x - left).round() as usize;
+        let origin_y = (top - glyph.y - metrics.height as f32).round() as usize;
         for row in 0..metrics.height {
             for col in 0..metrics.width {
-                let x = origin_x + col as i32;
-                let y = origin_y + row as i32;
-                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
-                    continue;
-                }
-                let dst = (y as usize * width as usize + x as usize) * 4;
-                let coverage = bitmap[row * metrics.width + col];
+                let dst = ((origin_y + row) * width as usize + origin_x + col) * 4;
+                let coverage = bitmap[row * metrics.width + col].max(rgba[dst + 3]);
                 rgba[dst..dst + 4].copy_from_slice(&[255, 255, 255, coverage]);
             }
         }
-        let align_shift = match item.alignment {
-            TextAlignment::Left => 0.0,
-            TextAlignment::Center => -(right - left) * 0.5,
-            TextAlignment::Right => -(right - left),
-        };
-        let x0 = (glyph.x + metrics.xmin as f32 + align_shift) * scale;
+        let u0 = origin_x as f32 / width as f32;
+        let u1 = (origin_x + metrics.width) as f32 / width as f32;
+        let v0 = (origin_y + metrics.height) as f32 / height as f32;
+        let v1 = origin_y as f32 / height as f32;
+        let x0 = (glyph.x - anchor_x) * scale;
         let x1 = x0 + metrics.width as f32 * scale;
-        let y0 = (glyph.y + metrics.ymin as f32 - bottom) * scale;
+        let y0 = (glyph.y - anchor_y) * scale;
         let y1 = y0 + metrics.height as f32 * scale;
         let base = vertices.len() as u32;
         vertices.extend([
             Vertex {
                 pos: [x0, y0, 0.0],
-                uv: [
-                    origin_x as f32 / width as f32,
-                    (origin_y + metrics.height as i32) as f32 / height as f32,
-                ],
+                uv: [u0, v0],
             },
             Vertex {
                 pos: [x1, y0, 0.0],
-                uv: [
-                    (origin_x + metrics.width as i32) as f32 / width as f32,
-                    (origin_y + metrics.height as i32) as f32 / height as f32,
-                ],
+                uv: [u1, v0],
             },
             Vertex {
                 pos: [x1, y1, 0.0],
-                uv: [
-                    (origin_x + metrics.width as i32) as f32 / width as f32,
-                    origin_y as f32 / height as f32,
-                ],
+                uv: [u1, v1],
             },
             Vertex {
                 pos: [x0, y1, 0.0],
-                uv: [
-                    origin_x as f32 / width as f32,
-                    origin_y as f32 / height as f32,
-                ],
+                uv: [u0, v1],
             },
         ]);
         indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -221,6 +188,7 @@ fn load_font(path: &Path) -> Result<Font, String> {
 
 /// Load and rasterize the original KSP credits scene using its serialized TextMesh
 /// components and font assets for the client's scene transition loop.
+#[allow(dead_code)]
 pub fn load_original(assets_root: &Path) -> Result<CreditsScene, String> {
     let scene_path = assets_root.join("_Scenes/kspcredits.unity");
     let source = std::fs::read_to_string(&scene_path)
@@ -280,16 +248,13 @@ pub fn load(scene: &Scene, graph: &SceneGraph, index: &GuidIndex) -> Result<Cred
 mod tests {
     use super::*;
 
-    fn assert_top_down_glyph_uvs(text: &str) {
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
-        let path = root.join("Assets/Font/calibri.ttf");
-        if !path.is_file() {
-            return;
-        }
-        let font = load_font(&path).unwrap();
-        let item = LegacyTextMesh {
+    fn test_font() -> Option<Font> {
+        let path = ksp_assets::install_root()?.join("Assets/Font/calibri.ttf");
+        path.is_file().then(|| load_font(&path).unwrap())
+    }
+
+    fn test_mesh(text: &str) -> LegacyTextMesh {
+        LegacyTextMesh {
             component_id: 1,
             game_object_id: 2,
             text: text.into(),
@@ -308,23 +273,80 @@ mod tests {
                 [1.0; 3],
             ),
             active_in_hierarchy: true,
-        };
+        }
+    }
+
+    #[test]
+    fn anchors_translate_the_quad_without_clipping_the_bitmap() {
+        let Some(font) = test_font() else { return };
+        let mut item = test_mesh("j");
+        item.alignment = TextAlignment::Center;
+        let px = item.font_size as f32;
+        let (metrics, bitmap) = font.rasterize('j', px);
+        assert!(bitmap.iter().any(|&alpha| alpha > 0));
+        use TextAnchor::*;
+        for (anchor, x, y) in [
+            (UpperLeft, 0.0, -1.0),
+            (UpperCenter, -0.5, -1.0),
+            (UpperRight, -1.0, -1.0),
+            (MiddleLeft, 0.0, -0.5),
+            (MiddleCenter, -0.5, -0.5),
+            (MiddleRight, -1.0, -0.5),
+            (LowerLeft, 0.0, 0.0),
+            (LowerCenter, -0.5, 0.0),
+            (LowerRight, -1.0, 0.0),
+        ] {
+            item.anchor = anchor;
+            let (quad, _, texture) = rasterize(&item, &font).unwrap();
+            let alpha: Vec<_> = texture.rgba.chunks_exact(4).map(|p| p[3]).collect();
+            assert_eq!(alpha, bitmap, "{anchor:?}");
+            assert_eq!(quad[0].uv, [0.0, 1.0]);
+            assert_eq!(quad[2].uv, [1.0, 0.0]);
+            assert_eq!(
+                quad[0].pos,
+                [
+                    x * metrics.width as f32 / px,
+                    y * metrics.height as f32 / px,
+                    0.0
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unequal_lines_align_independently_of_the_block_anchor() {
+        let Some(font) = test_font() else { return };
+        let mut item = test_mesh("MMM\r\nM");
+        item.anchor = TextAnchor::UpperRight;
+        item.line_spacing = 1.25;
+        for (alignment, fraction) in [
+            (TextAlignment::Left, 0.0),
+            (TextAlignment::Center, 0.5),
+            (TextAlignment::Right, 1.0),
+        ] {
+            item.alignment = alignment;
+            let (vertices, _, texture) = rasterize(&item, &font).unwrap();
+            assert_eq!(vertices.len(), 16);
+            let first = vertices[0].pos;
+            let last = vertices[8].pos;
+            let short = vertices[12].pos;
+            assert!((short[0] - (first[0] + fraction * (last[0] - first[0]))).abs() < 1e-5);
+            assert!((first[1] - short[1] - item.line_spacing).abs() < 1e-5);
+            let expected = ((short[0] - first[0]) * item.font_size as f32).round();
+            assert!((vertices[12].uv[0] * texture.width as f32 - expected).abs() < 1e-5);
+        }
+    }
+
+    fn assert_top_down_glyph_uvs(text: &str) {
+        let Some(font) = test_font() else { return };
+        let item = test_mesh(text);
         let glyphs = layout(&item, &font);
-        let (_, _, _, top) = bounds(
-            &glyphs,
-            &font,
-            item.font_size as f32,
-            item.anchor,
-            item.alignment,
-        );
+        let (_, _, _, top) = bounds(&glyphs);
         let (vertices, _, texture) = rasterize(&item, &font).unwrap();
-        let visible = glyphs
-            .iter()
-            .filter(|glyph| glyph.metrics.width > 0 && glyph.metrics.height > 0);
         assert!(!vertices.is_empty());
-        for (quad, glyph) in vertices.chunks_exact(4).zip(visible) {
+        for (quad, glyph) in vertices.chunks_exact(4).zip(glyphs) {
             let metrics = glyph.metrics;
-            let row = (top - glyph.y - metrics.ymin as f32 - metrics.height as f32).round();
+            let row = (top - glyph.y - metrics.height as f32).round();
             let top_v = row / texture.height as f32;
             let bottom_v = (row + metrics.height as f32) / texture.height as f32;
             assert_eq!(quad[0].uv[1], bottom_v);

@@ -1,6 +1,12 @@
 mod camera;
 mod canvas;
 mod credits;
+mod cutscene;
+#[allow(dead_code)]
+mod editor_scene;
+mod settings_scene;
+#[allow(dead_code)]
+mod tracking_station;
 mod ksp_install;
 mod loading;
 mod menu;
@@ -40,6 +46,12 @@ const MAIN_MENU_ENV_GUID: &str = "d981c5578599edd6e4c118844d28a503";
 const FIXED_STEP: f64 = 0.02;
 const WINDOW_TITLE: &str = "Kernel Space Program";
 static GUID_INDEX: OnceLock<Arc<GuidIndex>> = OnceLock::new();
+
+fn recovery_path(key: &str, relative: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os(key) {return Some(path.into());}
+    let path = std::env::temp_dir().join("opencode").join(relative);
+    path.is_file().then_some(path)
+}
 
 fn load_window_icon() -> Option<winit::window::Icon> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -231,6 +243,7 @@ struct LoadedScene {
     loading: Option<loading::Loading>,
     menu: Option<menu::Menu>,
     animation: Option<Box<Animation>>,
+    cutscene: Option<cutscene::Cutscene>,
     meshes: SceneMeshes,
     cameras: Vec<Camera>,
     draws: Vec<prepare::PreparedDraw>,
@@ -453,11 +466,11 @@ enum LoadEvent {
     GuidIndex(Arc<GuidIndex>),
     Fraction(String, f32),
     Ready(Phase, Box<LoadedScene>),
-    NavigationFailed(String),
+    NavigationFailed(Phase, String),
     Failed(String),
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
     #[default]
     Loading,
@@ -465,6 +478,45 @@ enum Phase {
     Settings,
     Credits,
     SpaceCenter,
+    Editor,
+    TrackingStation,
+    Flight,
+}
+
+impl Phase {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Loading => "ksploading.unity",
+            Self::MainMenu => "kspMainMenu.unity",
+            Self::Settings => "kspsettings.unity",
+            Self::Credits => "kspcredits.unity",
+            Self::SpaceCenter => "spaceCenter.unity",
+            Self::Editor => "editor.unity",
+            Self::TrackingStation => "trackingStation.unity",
+            Self::Flight => "pFlight4.unity",
+        }
+    }
+
+    fn from_file(name: &str) -> Result<Self, String> {
+        [Self::MainMenu, Self::Settings, Self::Credits, Self::SpaceCenter,
+         Self::Editor, Self::TrackingStation, Self::Flight]
+            .into_iter()
+            .find(|phase| phase.file() == name)
+            .ok_or_else(|| format!("Unsupported KSP_START_SCENE: {name}"))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Loading => "Loading",
+            Self::MainMenu => "Main Menu",
+            Self::Settings => "Settings",
+            Self::Credits => "Credits",
+            Self::SpaceCenter => "Space Center",
+            Self::Editor => "Editor",
+            Self::TrackingStation => "Tracking Station",
+            Self::Flight => "Flight",
+        }
+    }
 }
 
 fn stage<T, E>(
@@ -650,11 +702,11 @@ fn integrate_credits(
 
 impl LoadedScene {
     fn load(
-        _root: &Path,
-        name: &str,
+        phase: Phase,
         index: &GuidIndex,
         proxy: &EventLoopProxy<LoadEvent>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let name = phase.file();
         let root = ksp_assets::install_root()
             .ok_or_else(|| format!("{name}: KSP install root not found"))?;
         let path = root.join("Assets/_Scenes").join(name);
@@ -664,11 +716,10 @@ impl LoadedScene {
             ksp_assets::unity::Scene::from_documents(ksp_assets::unity::parse_as(&text, name)?)
         })
         .map_err(|error| format!("{name}: {error}"))?;
-        if name == "kspsettings.unity" {
-            let instance = "--- !u!1001 &9223372036854775807\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: d4ecdd778dd663746a5d4a3a2a31c89f, type: 3}\n  m_Modification:\n    m_TransformParent: {fileID: 6}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n";
-            let mut documents = scene.documents().to_vec();
-            documents.extend(ksp_assets::unity::parse(instance)?);
-            scene = Scene::from_documents(documents)?;
+        if phase == Phase::Settings {
+            scene = settings_scene::expand_settings_scene(&scene, index)?;
+        } else if phase == Phase::Flight {
+            scene = ksp_assets::prefab::with_canvas_spawners(&scene, index)?;
         }
         let _ = proxy.send_event(LoadEvent::Progress(format!(
             "{name}: loaded {} documents",
@@ -684,15 +735,10 @@ impl LoadedScene {
         };
         let mut menu = None;
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
-            if name == "spaceCenter.unity" {
-                let loaded =
-                    space_center_scene::load_space_center_scene(&path, root.join("Assets"))?;
-                let _ = proxy.send_event(LoadEvent::Progress(format!(
-                    "spaceCenter: {} source facilities ({} active); rendering expanded SceneAssets",
-                    loaded.facilities.len(),
-                    loaded.active_facilities().count()
-                )));
-                return Ok(loaded.source);
+            match phase {
+                Phase::Editor => return editor_scene::collect_editor_assets(&scene, index),
+                Phase::TrackingStation => return tracking_station::collect_tracking_station_assets(&scene, index),
+                _ => {}
             }
             SceneAssets::try_collect(&scene, index, |scene, graph| {
                 if name == "kspsettings.unity"
@@ -705,7 +751,7 @@ impl LoadedScene {
                 }
                 if let Some((_, root)) = &recovered {
                     menu = Some(menu::Menu::read(root, scene, graph)?);
-                } else {
+                } else if phase == Phase::MainMenu {
                     for diagnostic in select_menu_environment(scene, graph) {
                         let _ = proxy.send_event(LoadEvent::Progress(diagnostic));
                     }
@@ -727,6 +773,13 @@ impl LoadedScene {
         for diagnostic in &canvas.diagnostics {
             let _ = proxy.send_event(LoadEvent::Progress(diagnostic.clone()));
         }
+        let mut draws = load_stage(proxy, &format!("{name} draw preparation"), || {
+            if phase == Phase::SpaceCenter {
+                space_center_scene::prepare_space_center_scene(&assets).map(|prepared| prepared.draws)
+            } else {
+                Ok(prepare::prepare(&assets.meshes))
+            }
+        })?;
         let SceneAssets {
             documents: scene,
             graph,
@@ -756,11 +809,10 @@ impl LoadedScene {
                 failure.game_object_id, failure.message
             )));
         }
-        let mut draws = load_stage(proxy, &format!("{name} draw preparation"), || {
-            Ok::<_, std::convert::Infallible>(prepare::prepare(&meshes))
-        })?;
-        if name == "kspcredits.unity" {
-            let loaded = credits::load_original(&root.join("Assets"))?;
+        let mut cutscene = None;
+        if phase == Phase::Credits {
+            cutscene = cutscene::Cutscene::load(&scene, &graph, &cameras)?;
+            let loaded = credits::load(&scene, &graph, index)?;
             let credits_draw_count = loaded.draws.len();
             for diagnostic in integrate_credits(loaded, &graph, &mut meshes, &mut draws)? {
                 let _ = proxy.send_event(LoadEvent::Progress(format!("Credits: {diagnostic}")));
@@ -822,6 +874,15 @@ impl LoadedScene {
                 }
             }
         }
+        let visible_mesh = draws.iter().any(|draw| cameras.iter().any(|c| c.enabled && c.active_in_hierarchy && c.culling_mask & (1_u32 << draw.layer) != 0));
+        if !visible_mesh && !canvas.elements.iter().any(|e| match &e.graphic {
+            canvas::Graphic::Image(i) => canvas.textures.get(*i).is_some(),
+            canvas::Graphic::LoadingScreen => loading.is_some(),
+            canvas::Graphic::Text(text, _, i) => !text.trim().is_empty() && canvas.fonts.get(*i).is_some(),
+            canvas::Graphic::Button{label,..} => !label.trim().is_empty() && !canvas.fonts.is_empty(),
+        }) {
+            return Err(format!("{name}: no visible scene geometry or UI content ({} cameras, {} elements)", cameras.len(), canvas.elements.len()).into());
+        }
         let menu_buttons = MenuButton::collect(&scene, &graph);
         let animation = if scene.documents().iter().any(|doc| {
             doc.class_id == 114
@@ -844,6 +905,7 @@ impl LoadedScene {
             loading,
             menu,
             animation,
+            cutscene,
             meshes,
             cameras,
             draws,
@@ -938,6 +1000,8 @@ struct App {
     /// repeated instances of the same mesh bind one GPU buffer. Cleared with
     /// the scene.
     scene_handle_cache: std::collections::HashMap<(usize, usize, usize), SceneHandle>,
+    active_handles: Vec<SceneHandle>,
+    staged_handles: Vec<SceneHandle>,
     ui_textures: UiTextures,
     images: Vec<OverlayImage>,
     hits: Vec<(OverlayRect, usize)>,
@@ -1177,14 +1241,16 @@ impl UiTextures {
     fn upload(
         renderer: &mut WindowDevice,
         scene: &LoadedScene,
+        staged: &mut Vec<SceneHandle>,
     ) -> Result<Self, ksp_render::window::WindowError> {
+        let mut upload = |texture: &ksp_assets::texture::Texture| {
+            canvas::upload(renderer, texture).inspect(|handle| staged.push(*handle))
+        };
+        if let Some(font) = scene.canvas.fonts.first() {
+            for c in ' '..='~' {font.slot(c);}
+        }
         Ok(Self {
-            fonts: scene
-                .canvas
-                .fonts
-                .iter()
-                .map(|font| canvas::upload(renderer, &font.pixels.borrow()))
-                .collect::<Result<_, _>>()?,
+            fonts: scene.canvas.fonts.iter().map(|font| upload(&font.pixels.borrow())).collect::<Result<_, _>>()?,
             canvas_dimensions: scene
                 .canvas
                 .textures
@@ -1195,60 +1261,61 @@ impl UiTextures {
                 .canvas
                 .textures
                 .iter()
-                .map(|texture| canvas::upload(renderer, texture))
+                .map(upload)
                 .collect::<Result<_, _>>()?,
         })
     }
 }
 
 fn return_scene_destination(phase: &Phase) -> Option<(&'static str, Phase)> {
-    can_return_to_menu(phase).then_some(("kspMainMenu.unity", Phase::MainMenu))
+    can_return_to_menu(phase).then_some((Phase::MainMenu.file(), Phase::MainMenu))
 }
 
 fn can_return_to_menu(phase: &Phase) -> bool {
-    matches!(phase, Phase::Settings | Phase::Credits | Phase::SpaceCenter)
+    !matches!(phase, Phase::Loading | Phase::MainMenu)
 }
 
 fn menu_scene_destination(name: &str) -> Option<(&'static str, Phase)> {
-    match name {
-        "Settings" => Some(("kspsettings.unity", Phase::Settings)),
-        "Credits" => Some(("kspcredits.unity", Phase::Credits)),
-        _ => None,
-    }
+    let phase = match name {
+        "Settings" => Phase::Settings,
+        "Credits" => Phase::Credits,
+        "New Game" => Phase::SpaceCenter,
+        _ => return None,
+    };
+    Some((phase.file(), phase))
 }
 
 impl App {
     fn return_to_menu(&mut self) {
-        if self.navigation_pending {
-            return;
+        if let Some((_, phase)) = return_scene_destination(&self.phase) {
+            self.request_scene(phase);
         }
-        let Some((scene_name, phase)) = return_scene_destination(&self.phase) else {
-            return;
-        };
-        let Some(proxy) = self.proxy.clone() else {
-            return;
-        };
+    }
+
+    fn request_scene(&mut self, phase: Phase) {
+        if self.navigation_pending || !self.scene_presented || self.phase == phase { return; }
+        let Some(proxy) = self.proxy.clone() else { return; };
+        self.pressed = None;
+        self.menu_pressed = None;
         self.navigation_pending = true;
-        let load_proxy = proxy.clone();
-        let index = GUID_INDEX.get().cloned();
+        self.status_message = Some(format!("Loading {}...", phase.label()));
         std::thread::spawn(move || {
-            let result = (|| -> Result<LoadedScene, String> {
-                let root = ksp_assets::install_root().ok_or("KSP install root not found")?;
-                let index = index.ok_or("GUID index is not ready")?;
-                LoadedScene::load(root.as_path(), scene_name, &index, &load_proxy)
-                    .map_err(|error| error.to_string())
-            })();
-            match result {
-                Ok(scene) => {
-                    let _ = load_proxy.send_event(LoadEvent::Ready(phase, Box::new(scene)));
-                }
-                Err(error) => {
-                    let _ = load_proxy.send_event(LoadEvent::NavigationFailed(format!(
-                        "Main menu unavailable: {error}"
-                    )));
-                }
-            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let index = GUID_INDEX.get().ok_or("GUID index is not ready")?;
+                LoadedScene::load(phase, index, &proxy).map_err(|e| e.to_string())
+            })).unwrap_or_else(|_| Err("scene loader panicked".to_owned()));
+            let event = match result {
+                Ok(scene) => LoadEvent::Ready(phase, Box::new(scene)),
+                Err(error) => LoadEvent::NavigationFailed(phase, error),
+            };
+            let _ = proxy.send_event(event);
         });
+    }
+
+    fn navigation_failed(&mut self, phase:Phase, error:String) {
+        eprintln!("{} unavailable: {error}",phase.label());
+        self.navigation_pending = false;
+        self.status_message = Some(format!("{} unavailable. Press Esc to dismiss.",phase.label()));
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
@@ -1316,11 +1383,7 @@ impl ApplicationHandler<LoadEvent> for App {
             LoadEvent::GuidIndex(index) => {
                 let _ = GUID_INDEX.set(index);
             }
-            LoadEvent::NavigationFailed(message) => {
-                self.navigation_pending = false;
-                self.status_message = Some(message.clone());
-                eprintln!("{message}");
-            }
+            LoadEvent::NavigationFailed(phase, error) => self.navigation_failed(phase,error),
             LoadEvent::Failed(error) => {
                 self.fail(event_loop, format!("Loading failed: {error}"));
             }
@@ -1353,7 +1416,9 @@ impl ApplicationHandler<LoadEvent> for App {
                     && event.logical_key
                         == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
             {
-                self.return_to_menu();
+                if !self.navigation_pending && self.status_message.take().is_none() {
+                    self.return_to_menu();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some([position.x as f32, position.y as f32])
@@ -1361,14 +1426,17 @@ impl ApplicationHandler<LoadEvent> for App {
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
                 self.pointer = None;
                 self.pressed = None;
+                self.menu_pressed = None;
             }
             WindowEvent::MouseInput {
                 state,
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
+                if self.navigation_pending || !self.scene_presented {return;}
                 let hit = self.hit();
                 if state.is_pressed() {
+                    self.status_message = None;
                     self.menu_pressed = self.menu_hit();
                     self.pressed = if self.menu_pressed.is_none() {
                         self.hit()
@@ -1381,47 +1449,9 @@ impl ApplicationHandler<LoadEvent> for App {
                     && let Some(button) = scene.menu_buttons.get(index)
                 {
                     match button.name.as_str() {
-                        "Settings" | "Credits" => {
-                            if !self.navigation_pending
-                                && let Some((scene_name, phase)) =
-                                    menu_scene_destination(&button.name)
-                                && let Some(proxy) = self.proxy.clone()
-                            {
-                                self.navigation_pending = true;
-                                let button_name = button.name.clone();
-                                let _ = proxy.send_event(LoadEvent::Progress(format!(
-                                    "Main menu: loading {button_name}"
-                                )));
-                                let load_proxy = proxy.clone();
-                                let index = GUID_INDEX.get().cloned();
-                                std::thread::spawn(move || {
-                                    let result = (|| -> Result<LoadedScene, String> {
-                                        let root = ksp_assets::install_root()
-                                            .ok_or("KSP install root not found")?;
-                                        let index = index.ok_or("GUID index is not ready")?;
-                                        LoadedScene::load(
-                                            root.as_path(),
-                                            scene_name,
-                                            &index,
-                                            &load_proxy,
-                                        )
-                                        .map_err(|e| e.to_string())
-                                    })();
-                                    match result {
-                                        Ok(scene) => {
-                                            let _ = load_proxy.send_event(LoadEvent::Ready(
-                                                phase,
-                                                Box::new(scene),
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            let _ =
-                                                load_proxy.send_event(LoadEvent::NavigationFailed(
-                                                    format!("{button_name} unavailable: {error}"),
-                                                ));
-                                        }
-                                    }
-                                });
+                        "Settings" | "Credits" | "New Game" => {
+                            if let Some((_, phase)) = menu_scene_destination(&button.name) {
+                                self.request_scene(phase);
                             }
                         }
                         "Back" | "Start Game" => {
@@ -1443,47 +1473,6 @@ impl ApplicationHandler<LoadEvent> for App {
                             ) {
                                 let _ = animation.graph.set_active(stage_one, !to_game_modes);
                                 let _ = animation.graph.set_active(stage_two, to_game_modes);
-                            }
-                        }
-                        "New Game" => {
-                            if !self.navigation_pending
-                                && let Some(proxy) = self.proxy.clone()
-                            {
-                                self.navigation_pending = true;
-                                let button_name = button.name.clone();
-                                let _ = proxy.send_event(LoadEvent::Progress(
-                                    "Main menu: loading original spaceCenter scene".into(),
-                                ));
-                                let load_proxy = proxy.clone();
-                                let index = GUID_INDEX.get().cloned();
-                                std::thread::spawn(move || {
-                                    let result = (|| -> Result<LoadedScene, String> {
-                                        let root = ksp_assets::install_root()
-                                            .ok_or("KSP install root not found")?;
-                                        let index = index.ok_or("GUID index is not ready")?;
-                                        LoadedScene::load(
-                                            root.as_path(),
-                                            "spaceCenter.unity",
-                                            &index,
-                                            &load_proxy,
-                                        )
-                                        .map_err(|error| error.to_string())
-                                    })();
-                                    match result {
-                                        Ok(scene) => {
-                                            let _ = load_proxy.send_event(LoadEvent::Ready(
-                                                Phase::SpaceCenter,
-                                                Box::new(scene),
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            let _ =
-                                                load_proxy.send_event(LoadEvent::NavigationFailed(
-                                                    format!("{button_name} unavailable: {error}"),
-                                                ));
-                                        }
-                                    }
-                                });
                             }
                         }
                         "Continue Game" => {
@@ -1513,11 +1502,17 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             WindowEvent::Resized(_) => {
+                self.pressed = None;
+                self.menu_pressed = None;
+                self.hits.clear();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize();
                 }
             }
             WindowEvent::RedrawRequested => {
+                if let Some(scene) = &mut self.scene && let Some(path) = &mut scene.cutscene && path.advance(&mut scene.cameras, Instant::now()) {
+                    self.return_to_menu();
+                }
                 if let (Some(renderer), Some(scene), Some(window)) =
                     (&mut self.renderer, &mut self.scene, &self.window)
                 {
@@ -1689,10 +1684,18 @@ impl ApplicationHandler<LoadEvent> for App {
                         &mut self.images,
                         &mut self.hits,
                     );
+                    let banner = self.status_message.as_deref().and_then(|message| {
+                        let font = scene.canvas.fonts.first()?;
+                        let texture = *self.ui_textures.fonts.first()?;
+                        let width = (size.width as f32).min(720.);
+                        let rect = OverlayRect { x:(size.width as f32-width)*0.5, y:12., width, height:36., color:[0.02,0.02,0.03,0.9] };
+                        font.text(&mut self.images,texture,OverlayRect{y:18.,height:24.,color:[1.;4],..rect},message);
+                        Some(rect)
+                    });
                     match renderer.present_cameras_with_ui(
                         [0.0, 0.0, 0.0, 1.0],
                         &cameras[..count],
-                        &[],
+                        banner.as_slice(),
                         &self.images,
                     ) {
                         Ok(FrameStatus::Presented) if !self.scene_presented => {
@@ -1770,7 +1773,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 *index += 1;
             } else if self.scene.is_none() || self.scene_presented {
                 let (phase, mut scene, _) = self.upload.take().unwrap();
-                match UiTextures::upload(renderer, &scene) {
+                match UiTextures::upload(renderer, &scene, &mut self.staged_handles) {
                     Ok(textures) => {
                         eprintln!(
                             "UI upload: {} canvas textures, {} font textures, {} elements",
@@ -2350,7 +2353,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let root = root.as_path();
                 let index = Arc::new(load_stage(&proxy, "GUID index", || GuidIndex::scan(root))?);
                 let _ = proxy.send_event(LoadEvent::GuidIndex(Arc::clone(&index)));
-                let loading = LoadedScene::load(root, "ksploading.unity", &index, &proxy)?;
+                if let Some(file) = std::env::var_os("KSP_START_SCENE") {
+                    let phase = Phase::from_file(&file.to_string_lossy())?;
+                    let scene = LoadedScene::load(phase, &index, &proxy)?;
+                    let _ = proxy.send_event(LoadEvent::Ready(phase, Box::new(scene)));
+                    return Ok(());
+                }
+                let loading = LoadedScene::load(Phase::Loading, &index, &proxy)?;
                 let _ = proxy.send_event(LoadEvent::Ready(Phase::Loading, Box::new(loading)));
                 loading_continue
                     .recv()
@@ -2397,7 +2406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(format!("{} PNG cache errors", report.errors.len()).into());
                 }
                 drop(report);
-                let menu = LoadedScene::load(root, "kspMainMenu.unity", &index, &proxy)?;
+                let menu = LoadedScene::load(Phase::MainMenu, &index, &proxy)?;
                 let _ = proxy.send_event(LoadEvent::Ready(Phase::MainMenu, Box::new(menu)));
                 Ok(())
             })()

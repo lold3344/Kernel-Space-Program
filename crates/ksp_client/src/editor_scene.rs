@@ -1,9 +1,62 @@
-//! Loader-backed inspection of the original editor scene. This is scene data
-//! only; it does not implement a VAB, vessel editor, or runtime interaction.
+//! Collect the original editor scene and its serialized canvas spawners.
+//! This does not implement vessel construction or runtime interaction.
 
 use std::path::Path;
 
-use ksp_assets::{SceneAssets, guid::GuidIndex, scene_graph::Camera, unity::Scene};
+use crate::{
+    canvas::{Canvas, Graphic},
+    prepare::PreparedDraw,
+};
+use ksp_assets::{
+    SceneAssets, guid::GuidIndex, scene_graph::Camera, ui::ComponentKind, unity::Scene,
+};
+
+/// Takes the original, unexpanded editor scene and the client's existing index.
+pub fn collect_editor_assets(scene: &Scene, index: &GuidIndex) -> Result<SceneAssets, String> {
+    let scene = ksp_assets::prefab::with_canvas_spawners(scene, index)?;
+    SceneAssets::try_collect(&scene, index, |_, _| Ok(()))
+}
+
+/// Check the renderer's prepared inputs, not the raw MonoBehaviour inventory.
+/// An empty button still supplies a hit region, but it does not draw anything.
+pub fn check_editor_renderability(
+    cameras: &[Camera],
+    draws: &[PreparedDraw],
+    canvas: &Canvas,
+) -> Result<(), String> {
+    let mut active = cameras
+        .iter()
+        .filter(|c| c.enabled && c.active_in_hierarchy)
+        .peekable();
+    if active.peek().is_none() {
+        return Err("editor.unity: no enabled camera in the active hierarchy".into());
+    }
+    let layers = active.fold(0, |mask, camera| mask | camera.culling_mask);
+    let has_mesh = draws
+        .iter()
+        .any(|draw| !draw.indices.is_empty() && layers & (1_u32 << draw.layer) != 0);
+    let has_graphic = canvas.elements.iter().any(|element| {
+        element.color[3] > 0.0
+            && match &element.graphic {
+                Graphic::Image(id) => canvas.textures.get(*id).is_some(),
+                Graphic::Text(text, _, font) => {
+                    !text.trim().is_empty() && canvas.fonts.get(*font).is_some()
+                }
+                Graphic::Button { label, .. } => {
+                    !label.trim().is_empty() && !canvas.fonts.is_empty()
+                }
+                Graphic::LoadingScreen => false,
+            }
+    });
+    if !has_mesh && !has_graphic {
+        return Err(format!(
+            "editor.unity: no mesh draw on an active camera layer or drawable Canvas graphic ({} prepared draws, {} Canvas elements)",
+            draws.len(),
+            canvas.elements.len()
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneRole {
@@ -84,8 +137,10 @@ pub fn load_editor_scene(
     )?;
     let index = GuidIndex::scan(asset_root)
         .map_err(|error| format!("{}: {error}", asset_root.display()))?;
-    let source = SceneAssets::try_collect(&scene, &index, |_, _| Ok(()))?;
+    collect_editor_assets(&scene, &index).map(inspect_editor_assets)
+}
 
+pub fn inspect_editor_assets(source: SceneAssets) -> EditorSceneInspection {
     let roles = source
         .graph
         .nodes
@@ -114,50 +169,28 @@ pub fn load_editor_scene(
             })
         })
         .collect();
+    let count = |kind| {
+        source
+            .ui
+            .components
+            .iter()
+            .filter(|component| component.kind == kind)
+            .count()
+    };
     let ui = UiInspection {
         components: source.ui.components.len(),
-        canvases: source
-            .ui
-            .components
-            .iter()
-            .filter(|component| component.kind == ksp_assets::ui::ComponentKind::Canvas)
-            .count(),
-        rect_transforms: source
-            .ui
-            .components
-            .iter()
-            .filter(|component| component.kind == ksp_assets::ui::ComponentKind::RectTransform)
-            .count(),
-        buttons: source
-            .ui
-            .components
-            .iter()
-            .filter(|component| component.kind == ksp_assets::ui::ComponentKind::Button)
-            .count(),
-        text_components: source
-            .ui
-            .components
-            .iter()
-            .filter(|component| {
-                matches!(
-                    component.kind,
-                    ksp_assets::ui::ComponentKind::Text
-                        | ksp_assets::ui::ComponentKind::MonoBehaviour
-                ) && component.raw["MonoBehaviour"]["m_Script"]["guid"]
-                    .as_str()
-                    .is_some_and(|guid| {
-                        guid.eq_ignore_ascii_case("f4688fdb7df04437aeb418b961361dc5")
-                    })
-            })
-            .count(),
+        canvases: count(ComponentKind::Canvas),
+        rect_transforms: count(ComponentKind::RectTransform),
+        buttons: count(ComponentKind::Button),
+        text_components: count(ComponentKind::Text),
     };
 
-    Ok(EditorSceneInspection {
+    EditorSceneInspection {
         source,
         roles,
         cameras,
         ui,
-    })
+    }
 }
 
 /// Optional integration test paths; absence of local KSP data is not a failure.
@@ -197,12 +230,12 @@ mod tests {
                 "expected camera {camera_name} in loaded editor scene"
             );
         }
-        assert_eq!(inspection.ui.components, 17);
-        assert_eq!(inspection.ui.canvases, 0);
-        assert_eq!(inspection.ui.rect_transforms, 0);
-        assert_eq!(inspection.ui.buttons, 0);
-        assert_eq!(inspection.ui.text_components, 0);
-        assert!(inspection.active_camera_names().count() > 0);
+        assert!(inspection.ui.components > 17);
+        assert_eq!(inspection.ui.canvases, 2);
+        assert!(inspection.ui.rect_transforms > 0);
+        assert!(inspection.ui.buttons > 0);
+        assert!(inspection.ui.text_components > 0);
+        assert_eq!(inspection.active_camera_names().count(), 5);
         let render_order = inspection
             .active_cameras_in_render_order()
             .into_iter()
@@ -221,6 +254,11 @@ mod tests {
             .position(|(name, _)| *name == "Main Camera")
             .expect("original editor scene main camera");
         assert!(scenery_index < main_index);
+    }
+
+    #[test]
+    fn no_camera_is_not_a_renderable_editor() {
+        assert!(check_editor_renderability(&[], &[], &Canvas::default()).is_err());
     }
 
     #[test]

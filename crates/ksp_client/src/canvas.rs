@@ -522,6 +522,137 @@ MonoBehaviour:
     }
 
     #[test]
+    fn nested_world_canvas_contributes_layout_but_not_the_viewport() {
+        let scene = SCENE
+            .replace(
+                "m_Children: [{fileID: 102}]",
+                "m_Children: [{fileID: 102}, {fileID: 107}]",
+            )
+            .replace(
+                "m_GameObject: {fileID: 7}\n  m_Father: {fileID: 0}",
+                "m_GameObject: {fileID: 7}\n  m_Father: {fileID: 101}",
+            )
+            .replace(
+                "m_Children: [{fileID: 108}]\n  m_AnchorMin: {x: 0, y: 0}",
+                "m_Children: [{fileID: 108}]\n  m_AnchorMin: {x: 0.5, y: 0}",
+            );
+        let scene = Scene::from_documents(unity::parse(&scene).unwrap()).unwrap();
+        let index = GuidIndex::default();
+        let source = SceneAssets::collect(&scene, &index, |_, _| {}).unwrap();
+        let canvas = Canvas::collect(&source, &index);
+        let text = canvas.elements.iter().find(|e| e.id == 208).unwrap();
+        let layout = |id| {
+            let rt = &scene.document(id).unwrap().data["RectTransform"];
+            RectTransformLayout::from_yaml(rt).unwrap()
+        };
+        let nested = layout(107);
+        let child = layout(108);
+        assert_eq!(nested.anchor_min, [0.5, 0.]);
+        assert_eq!(nested.anchor_max, [1., 1.]);
+        assert_eq!(child.size_delta, [100., 20.]);
+        assert_eq!(child.pivot, [0.5, 0.5]);
+        let (w, h) = (800., 600.);
+        let bounds = text.rect(w, h);
+        // The child stretches across the right half, expanding about its pivot.
+        let left = w * nested.anchor_min[0] as f32;
+        let dx = child.size_delta[0] as f32;
+        let dy = child.size_delta[1] as f32;
+        assert_eq!(bounds.x, left - dx * child.pivot[0] as f32);
+        assert_eq!(bounds.width, w - left + dx);
+        assert_eq!(bounds.y, -dy * (1. - child.pivot[1] as f32));
+        assert_eq!(bounds.height, h + dy);
+    }
+
+    fn expanded_settings() -> Option<(SceneAssets, GuidIndex)> {
+        let root = ksp_assets::install_root()?.join("Assets");
+        let input = std::fs::read_to_string(root.join("_Scenes/kspsettings.unity")).unwrap();
+        let docs = unity::parse_as(&input, "kspsettings.unity").unwrap();
+        let scene = Scene::from_documents(docs).unwrap();
+        let index = GuidIndex::scan(root.join("GameObject")).unwrap();
+        let scene = ksp_assets::prefab::with_canvas_spawners(&scene, &index).unwrap();
+        let source = SceneAssets::try_collect(&scene, &index, |_, graph| {
+            let screen = graph.nodes.iter().find(|n| n.name == "Screen").unwrap();
+            graph.set_active(screen.game_object_id, true)
+        })
+        .unwrap();
+        Some((source, index))
+    }
+
+    #[test]
+    fn expanded_settings_buttons_fit_above_bottom_anchor_and_exclude_reset_popup() {
+        let Some((source, index)) = expanded_settings() else {
+            return;
+        };
+        let canvas = Canvas::collect(&source, &index);
+        let mut ancestors = ["Canvas", "Background", "ActionButtons"].map(|name| {
+            let node = source.graph.nodes.iter().find(|n| n.name == name).unwrap();
+            RectTransformLayout::from_yaml(node.rect_transform.as_ref().unwrap()).unwrap()
+        });
+        assert_eq!(ancestors[0].pivot, [0., 1.]);
+        assert_eq!(ancestors[2].anchored_position, [10., 30.]);
+        assert_eq!(ancestors[2].size_delta, [100., 0.]);
+        let names = [
+            "ButtonAccept",
+            "ButtonApply",
+            "ButtonRevert",
+            "ButtonCancel",
+            "ButtonReset",
+        ];
+        ancestors[2].size_delta[1] = 140.;
+        let buttons: Vec<_> = canvas
+            .elements
+            .iter()
+            .filter(|e| matches!(e.graphic, Graphic::Button { .. }))
+            .collect();
+        assert_eq!(buttons.len(), names.len(), "{:?}", canvas.diagnostics);
+        for ((button, name), y) in buttons.iter().zip(names).zip([550., 578., 606., 634., 662.]) {
+            let doc = source.documents.document(button.id).unwrap();
+            let owner = source
+                .documents
+                .resolve_local(&doc.data["MonoBehaviour"]["m_GameObject"])
+                .unwrap();
+            assert_eq!(owner.data["GameObject"]["m_Name"].as_str(), Some(name));
+            let (own, parents) = button.parent_chain.split_last().unwrap();
+            assert_eq!(parents, ancestors);
+            assert_eq!(own.size_delta, [100., 28.]);
+            for (w, h) in [(1280., 720.), (1920., 1080.)] {
+                let bounds = button.rect(w, h);
+                assert_eq!((bounds.x, bounds.y), (10., y + h - 720.));
+                assert_eq!((bounds.width, bounds.height), (100., 28.));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_child_text_inherits_layout_after_a_sibling_is_hidden() {
+        use yaml_rust2::Yaml;
+        let Some((mut source, index)) = expanded_settings() else {
+            return;
+        };
+        let nodes = &source.graph.nodes;
+        let apply = nodes.iter().find(|n| n.name == "ButtonApply").unwrap();
+        let accept = nodes.iter().find(|n| n.name == "ButtonAccept").unwrap();
+        let child = nodes.iter().find(|n| n.parent == Some(apply.transform_id)).unwrap();
+        let text = source.ui.components.iter_mut().find(|c| {
+            c.kind == ComponentKind::Text
+                && c.game_object.as_ref().is_some_and(|r| r.file_id == child.game_object_id)
+        }).unwrap();
+        // Supply just the absent TMP fields in memory, leaving the prefab layout intact.
+        let fields = text.raw.as_mut_hash().unwrap()
+            .get_mut(&Yaml::String("MonoBehaviour".into())).unwrap().as_mut_hash().unwrap();
+        fields.insert(Yaml::String("m_text".into()), Yaml::String("test".into()));
+        fields.insert(Yaml::String("m_fontSize".into()), Yaml::Integer(16));
+        let id = text.file_id;
+        source.graph.set_active(accept.game_object_id, false).unwrap();
+        let canvas = Canvas::collect(&source, &index);
+        let label = canvas.elements.iter().find(|e| e.id == id).unwrap();
+        let bounds = label.rect(1280., 720.);
+        assert_eq!((bounds.x, bounds.y), (10., 578.));
+        assert_eq!((bounds.width, bounds.height), (100., 28.));
+        assert_eq!(label.parent_chain[2].size_delta, [100., 112.]);
+    }
+
+    #[test]
     fn collect_keeps_only_active_screen_canvas_descendants() {
         let source = assets();
         let canvas = Canvas::collect(&source, &GuidIndex::default());
@@ -592,6 +723,102 @@ pub struct Canvas {
     /// Non-fatal UI problems collected during canvas build (4.5: replaces
     /// `eprintln!` on the hot path — the caller surfaces them via LoadEvent).
     pub diagnostics: Vec<String>,
+}
+
+// Settings uses a fixed-width VerticalLayoutGroup with a minimum-height
+// ContentSizeFitter. Resolve driven transforms before walking any graphic's chain.
+fn fitted_vertical_layouts(
+    assets: &SceneAssets,
+    nodes: &HashMap<i64, &ksp_assets::scene_graph::Node>,
+) -> HashMap<i64, RectTransformLayout> {
+    const VERTICAL_GROUP: i64 = 1297475563;
+    const CONTENT_FITTER: i64 = 1741964061;
+    const LAYOUT_ELEMENT: i64 = 1679637790;
+    let mut scripts = HashMap::new();
+    for component in &assets.ui.components {
+        if component.class_id != 114 || component.enabled != Some(true) {
+            continue;
+        }
+        let data = &component.raw["MonoBehaviour"];
+        let script = &data["m_Script"];
+        if script["guid"].as_str() == Some("d3e719b59ab71ba3f6b398058c866280")
+            && let Some(id @ (VERTICAL_GROUP | CONTENT_FITTER | LAYOUT_ELEMENT)) = script["fileID"].as_i64()
+            && let Some(owner) = &component.game_object
+        {
+            scripts.insert((owner.file_id, id), data);
+        }
+    }
+    let mut layouts = HashMap::new();
+    for (&(go, kind), &group) in &scripts {
+        if kind != VERTICAL_GROUP {
+            continue;
+        }
+        let Some(fitter) = scripts.get(&(go, CONTENT_FITTER)) else {
+            continue;
+        };
+        if fitter["m_HorizontalFit"].as_i64() != Some(0)
+            || fitter["m_VerticalFit"].as_i64() != Some(1)
+            || group["m_ChildControlHeight"].as_i64() == Some(0)
+            || group["m_ChildControlWidth"].as_i64() == Some(0)
+        {
+            continue;
+        }
+        let Some(node) = nodes.get(&go).filter(|n| n.active_in_hierarchy) else {
+            continue;
+        };
+        let Some(rt) = &node.rect_transform else { continue };
+        let Ok(mut parent) = RectTransformLayout::from_yaml(rt) else { continue };
+        if parent.anchor_min != parent.anchor_max || parent.size_delta[0] <= 0. {
+            continue;
+        }
+        let number = |v: &yaml_rust2::Yaml| {
+            v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).filter(|n| n.is_finite())
+        };
+        let padding = &group["m_Padding"];
+        let [left, right, top, bottom] = ["m_Left", "m_Right", "m_Top", "m_Bottom"]
+            .map(|key| number(&padding[key]).unwrap_or(0.));
+        let spacing = number(&group["m_Spacing"]).unwrap_or(0.);
+        let width = parent.size_delta[0] - left - right;
+        let mut rows = Vec::new();
+        let mut cursor = top;
+        // A missing layout input makes the entire fit indeterminate, not a zero-height row.
+        let mut fit = || -> Option<()> {
+            for child in rt["m_Children"].as_vec()? {
+                let doc = assets.documents.resolve_local(child)?;
+                let raw = &doc.data["RectTransform"];
+                let owner = raw["m_GameObject"]["fileID"].as_i64()?;
+                if !nodes.get(&owner)?.active_in_hierarchy {
+                    continue;
+                }
+                let element = scripts.get(&(owner, LAYOUT_ELEMENT))?;
+                if element["m_IgnoreLayout"].as_i64() == Some(1) {
+                    continue;
+                }
+                let height = number(&element["m_MinHeight"]).filter(|h| *h >= 0.)?;
+                let min_width = number(&element["m_MinWidth"]).filter(|w| *w >= 0.)?;
+                let mut row = RectTransformLayout::from_yaml(raw).ok()?;
+                if !rows.is_empty() {
+                    cursor += spacing;
+                }
+                row.anchor_min = [0., 1.];
+                row.anchor_max = [0., 1.];
+                row.size_delta = [width.max(min_width), height];
+                row.anchored_position = [
+                    left + row.size_delta[0] * row.pivot[0],
+                    -cursor - height * (1. - row.pivot[1]),
+                ];
+                rows.push((doc.file_id, row));
+                cursor += height;
+            }
+            Some(())
+        };
+        if fit().is_some() && !rows.is_empty() {
+            parent.size_delta[1] = cursor + bottom;
+            layouts.insert(node.transform_id, parent);
+            layouts.extend(rows);
+        }
+    }
+    layouts
 }
 
 impl Canvas {
@@ -785,6 +1012,7 @@ impl Canvas {
                 {
                     break None;
                 }
+                let parent = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0);
                 if let Some(&(enabled, world, sort)) = canvases.get(go) {
                     if !enabled {
                         break None;
@@ -792,20 +1020,17 @@ impl Canvas {
                     if !world {
                         break Some(sort);
                     }
-                    // A nested world-space Canvas can still be a layout group
-                    // inside a screen-space Canvas. Continue to its parent so
-                    // the enclosing screen Canvas owns the final viewport.
-                    if let Some(parent) = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0) {
-                        current_rt = Some(parent);
-                        continue;
+                    // A nested world-space Canvas inherits the screen viewport,
+                    // but its RectTransform and sibling order still apply below.
+                    if parent.is_none() {
+                        if component.kind == ComponentKind::Text {
+                            result.diagnostics.push(format!(
+                                "UI text {}: unsupported root World Space Canvas {}",
+                                component.file_id, go
+                            ));
+                        }
+                        break None;
                     }
-                    if component.kind == ComponentKind::Text {
-                        result.diagnostics.push(format!(
-                            "UI text {}: unsupported root World Space Canvas {}",
-                            component.file_id, go
-                        ));
-                    }
-                    break None;
                 }
                 // Collect layout only from RectTransform; plain Transform is pass-through.
                 if *is_rect && let Ok(layout) = RectTransformLayout::from_yaml(rt) {
@@ -813,7 +1038,7 @@ impl Canvas {
                     order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
                 }
                 // Move to parent transform (any type).
-                current_rt = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0);
+                current_rt = parent;
             };
             let Some(canvas_order) = canvas_order else {
                 drop_chain += 1;

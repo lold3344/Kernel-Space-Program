@@ -9,6 +9,7 @@ use gpu_allocator::vulkan::{
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
+    collections::HashMap,
     error::Error,
     fmt,
     sync::{
@@ -46,7 +47,7 @@ impl fmt::Display for WindowError {
             Self::UnsupportedSurface => write!(f, "surface does not support a suitable swapchain"),
             Self::Unusable => write!(f, "presentation failed and the device must be recreated"),
             Self::Scene(e) => write!(f, "scene: {e}"),
-            Self::InvalidScene => write!(f, "invalid scene handle"),
+            Self::InvalidScene => write!(f, "invalid or released scene handle"),
             Self::InvalidCameraClearFlags(flags) => {
                 write!(f, "invalid camera clear flags: {flags}")
             }
@@ -90,14 +91,20 @@ pub enum FrameStatus {
     Skipped,
 }
 
-/// A loaded mesh/texture pair, valid for the lifetime of its window device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SceneHandle {
-    owner: u64,
-    index: usize,
-}
+/// A loaded mesh/texture pair, valid until unloaded or its window device is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SceneHandle(u64);
 
-static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+impl SceneHandle {
+    fn new() -> Self {
+        // Never reuse an ID, even across windows or after an unload.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("scene handle space exhausted"),
+        )
+    }
+}
 
 /// One indexed draw with a column-major model-view-projection matrix.
 pub struct Draw {
@@ -232,20 +239,74 @@ mod swapchain_tests {
     }
 }
 
-struct SceneEntry {
-    /// GPU-side scene (vertex/index/image buffers + pipelines). CPU-side copies
-    /// are not kept — a format change only rebuilds pipelines (3.3), so there is
-    /// no need to retain the source data on the CPU.
-    gpu: Option<Scene>,
+fn release_batch<T>(
+    scenes: &mut HashMap<SceneHandle, T>,
+    handles: &[SceneHandle],
+    wait: impl FnOnce() -> Result<(), WindowError>,
+) -> Result<usize, WindowError> {
+    if !handles.iter().any(|handle| scenes.contains_key(handle)) {
+        return Ok(0);
+    }
+    wait()?;
+    let before = scenes.len();
+    for handle in handles {
+        scenes.remove(handle);
+    }
+    Ok(before - scenes.len())
+}
+
+#[cfg(test)]
+mod unload_tests {
+    use super::*;
+
+    #[test]
+    fn batch_waits_once_and_spares_newer_uploads() {
+        let [mesh, texture, newer, foreign] = std::array::from_fn(|_| SceneHandle::new());
+        let mut scenes = HashMap::from([(mesh, "mesh"), (texture, "ui"), (newer, "next")]);
+        let mut waits = 0;
+        let released = release_batch(&mut scenes, &[mesh, mesh, foreign, texture], || {
+            waits += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(released, 2);
+        assert_eq!(waits, 1);
+        assert_eq!(scenes, HashMap::from([(newer, "next")]));
+    }
+
+    #[test]
+    fn empty_or_repeated_batch_does_not_wait_or_release_a_replacement() {
+        let old = SceneHandle::new();
+        let mut scenes = HashMap::from([(old, ())]);
+        release_batch(&mut scenes, &[old], || Ok(())).unwrap();
+        let replacement = SceneHandle::new();
+        scenes.insert(replacement, ());
+        for batch in [&[][..], &[old][..]] {
+            let count = release_batch(&mut scenes, batch, || panic!("unexpected wait")).unwrap();
+            assert_eq!(count, 0);
+        }
+        assert!(scenes.contains_key(&replacement));
+    }
+
+    #[test]
+    fn failed_wait_keeps_every_handle() {
+        let handles = [SceneHandle::new(), SceneHandle::new()];
+        let mut scenes = HashMap::from(handles.map(|handle| (handle, ())));
+        let result = release_batch(&mut scenes, &handles, || Err(vk::Result::TIMEOUT.into()));
+        assert!(matches!(
+            result,
+            Err(WindowError::Vulkan(vk::Result::TIMEOUT))
+        ));
+        assert!(handles.iter().all(|handle| scenes.contains_key(handle)));
+    }
 }
 
 /// Owns the window and all Vulkan objects that depend on its native handles.
 /// Call `resize` on window resize events and `present_clear` on redraw.
 pub struct WindowDevice {
     allocator: Option<Arc<Mutex<Allocator>>>,
-    scenes: Vec<SceneEntry>,
+    scenes: HashMap<SceneHandle, Scene>,
     overlay: Option<Overlay>,
-    owner: u64,
     device: ash::Device,
     state: InstanceState,
     window: Arc<Window>,
@@ -377,9 +438,8 @@ impl WindowDevice {
         let swapchain_loader = ash::khr::swapchain::Device::new(&state.instance, &device);
         let mut this = Self {
             allocator: Some(Arc::new(Mutex::new(allocator))),
-            scenes: Vec::new(),
+            scenes: HashMap::new(),
             overlay: None,
-            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             device,
             state,
             window,
@@ -495,13 +555,26 @@ impl WindowDevice {
             )
         }
         .map_err(WindowError::Scene)?;
-        let handle = SceneHandle {
-            owner: self.owner,
-            index: self.scenes.len(),
-        };
-        self.scenes.push(SceneEntry { gpu: Some(gpu) });
+        let handle = SceneHandle::new();
+        self.scenes.insert(handle, gpu);
         Ok(handle)
     }
+
+    /// Release draw and texture handles no longer needed after a scene transition.
+    /// Returns the number released, ignoring duplicates, stale and foreign handles.
+    /// A failed wait leaves all handles intact.
+    pub fn unload_scenes(&mut self, handles: &[SceneHandle]) -> Result<usize, WindowError> {
+        if self.unusable {
+            return Err(WindowError::Unusable);
+        }
+        release_batch(&mut self.scenes, handles, || {
+            // Uploads are synchronous. Only submitted frames can still use these scenes.
+            let fences = self.frame_sync.each_ref().map(|slot| slot.fence);
+            unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) }?;
+            Ok(())
+        })
+    }
+
     /// Re-upload RGBA pixels into an existing scene texture (same dimensions).
     /// Used by the font atlas, which rasterises glyphs after the initial upload.
     pub fn update_texture(
@@ -514,21 +587,12 @@ impl WindowDevice {
         if self.unusable {
             return Err(WindowError::Unusable);
         }
-        let entry = self
+        let scene = self
             .scenes
-            .get_mut(handle.index)
-            .filter(|e| e.gpu.is_some())
+            .get_mut(&handle)
             .ok_or(WindowError::InvalidScene)?;
-        unsafe {
-            entry.gpu.as_mut().expect("checked above").update_texture(
-                self.queue,
-                self.queue_family_index,
-                width,
-                height,
-                rgba,
-            )
-        }
-        .map_err(WindowError::Scene)
+        unsafe { scene.update_texture(self.queue, self.queue_family_index, width, height, rgba) }
+            .map_err(WindowError::Scene)
     }
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
@@ -836,11 +900,8 @@ impl WindowDevice {
             self.render_pass_format = chosen.format;
             // Rebind existing GPU buffers to the new render pass by rebuilding
             // only their pipelines — no vertex/texture re-upload.
-            for entry in &mut self.scenes {
-                if let Some(gpu) = entry.gpu.as_mut() {
-                    unsafe { gpu.recreate_pipeline(self.render_pass) }
-                        .map_err(WindowError::Scene)?;
-                }
+            for gpu in self.scenes.values_mut() {
+                unsafe { gpu.recreate_pipeline(self.render_pass) }.map_err(WindowError::Scene)?;
             }
         }
         // `destroy_swapchain` drops the overlay, but the format path above
@@ -918,9 +979,10 @@ impl WindowDevice {
         if self.unusable {
             return Err(WindowError::Unusable);
         }
-        if images.iter().any(|image| {
-            image.texture.owner != self.owner || image.texture.index >= self.scenes.len()
-        }) {
+        if images
+            .iter()
+            .any(|image| !self.scenes.contains_key(&image.texture))
+        {
             return Err(WindowError::InvalidScene);
         }
         if let Some(camera) = cameras
@@ -932,7 +994,7 @@ impl WindowDevice {
         if cameras
             .iter()
             .flat_map(|camera| camera.opaque.iter().chain(camera.transparent.iter()))
-            .any(|draw| draw.scene.owner != self.owner || draw.scene.index >= self.scenes.len())
+            .any(|draw| !self.scenes.contains_key(&draw.scene))
         {
             return Err(WindowError::InvalidScene);
         }
@@ -1087,11 +1149,11 @@ impl WindowDevice {
                 }
                 for (draws, transparent) in [(camera.opaque, false), (camera.transparent, true)] {
                     for draw in draws {
-                        self.scenes[draw.scene.index]
-                            .gpu
-                            .as_ref()
-                            .expect("scene is recreated with swapchain")
-                            .draw_with_transparency(command, &draw.mvp, transparent);
+                        self.scenes[&draw.scene].draw_with_transparency(
+                            command,
+                            &draw.mvp,
+                            transparent,
+                        );
                     }
                 }
             }
@@ -1100,11 +1162,7 @@ impl WindowDevice {
                     .as_ref()
                     .expect("overlay is recreated with swapchain")
                     .draw_images(command, self.extent, images, |handle| {
-                        self.scenes[handle.index]
-                            .gpu
-                            .as_ref()
-                            .expect("texture is recreated with swapchain")
-                            .texture_descriptor()
+                        self.scenes[&handle].texture_descriptor()
                     });
             }
             if !overlay.is_empty() {

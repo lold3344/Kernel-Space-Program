@@ -7,8 +7,18 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use ksp_assets::{SceneAssets, guid::GuidIndex, unity};
+use ksp_assets::{SceneAssets, guid::GuidIndex, prefab, unity};
 use yaml_rust2::Yaml;
+
+/// Collect the original scene and its serialized canvas spawns in one renderer
+/// graph. The shared expander remaps prefab-local IDs before UI and camera lookup.
+pub fn collect_tracking_station_assets(
+    scene: &unity::Scene,
+    index: &GuidIndex,
+) -> Result<SceneAssets, String> {
+    let source = prefab::with_canvas_spawners(scene, index)?;
+    SceneAssets::try_collect(&source, index, |_, _| Ok(()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedReference {
@@ -369,14 +379,11 @@ mod tests {
 
     #[test]
     fn loads_original_tracking_station_scene_and_serialized_prefabs() {
-        let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
-        if !root.is_dir() {
-            eprintln!(
-                "Original KSP assets unavailable at {}; test skipped",
-                root.display()
-            );
+        let Some(root) = ksp_assets::install_root() else {
+            eprintln!("Original KSP assets unavailable; test skipped");
             return;
-        }
+        };
+        let root = root.join("Assets");
         let mut runtime =
             TrackingStationRuntime::load(root.join("_Scenes/trackingStation.unity"), root)
                 .expect("load original tracking station scene and prefabs");
@@ -391,13 +398,19 @@ mod tests {
                 .iter()
                 .any(|node| node.name == "KnowledgeBase")
         );
-        assert!(
-            loaded.prefabs.iter().any(|prefab| prefab
-                .source
-                .file_name()
-                .is_some_and(|name| name == "TrackingStation.prefab")),
-            "TrackingStationSpawner's serialized prefab was not loaded"
-        );
+        let spawn = loaded
+            .assets
+            .ui
+            .components
+            .iter()
+            .flat_map(|component| &component.references)
+            .find(|reference| reference.path == "prefabs[0].prefab")
+            .expect("serialized station prefab reference");
+        assert!(!loaded.unresolved_references.iter().any(|reference| {
+            reference.source == loaded.source
+                && reference.file_id == spawn.file_id
+                && Some(&reference.guid) == spawn.guid.as_ref()
+        }));
         let tracking_station = loaded
             .prefabs
             .iter()
@@ -408,7 +421,14 @@ mod tests {
                     .is_some_and(|name| name == "TrackingStation.prefab")
             })
             .expect("TrackingStation prefab result");
+        assert_eq!(spawn.guid.as_ref(), Some(&tracking_station.guid));
         let tracking_station = &tracking_station.assets;
+        let wrapper = tracking_station.documents.document(spawn.file_id).unwrap();
+        let canvas = tracking_station
+            .documents
+            .resolve_local(&wrapper.data["MonoBehaviour"]["canvas"])
+            .expect("serialized canvas wrapper must point to a local Canvas");
+        assert_eq!(canvas.class_id, 223);
         assert!(
             tracking_station
                 .graph

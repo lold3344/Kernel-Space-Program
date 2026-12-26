@@ -87,7 +87,7 @@ pub fn bind_scene(
         }
         let game_object_id = match doc.class_id {
             1 => Some(doc.file_id),
-            _ => scene_component_owner(doc),
+            _ => scene_component_owner(scene, doc),
         };
         let node =
             game_object_id.and_then(|id| graph.nodes.iter().find(|n| n.game_object_id == id));
@@ -239,9 +239,8 @@ fn lifecycle_eligibility(
 }
 
 /// Map one serialized YAML value onto a managed value. Object references
-/// resolve through the registry built in pass one; external assets resolve
-/// to null (Unity would hand us the imported object — loading it is a later
-/// stage), unsupported shapes are an error the caller records.
+/// resolve through the registry built in pass one. External assets and
+/// unsupported shapes leave the field at its initial null value with a note.
 fn serialized_value(
     rt: &mut ScriptRuntime,
     value: &Yaml,
@@ -251,10 +250,7 @@ fn serialized_value(
         return Ok(Value::Null);
     }
     if value.as_hash().is_some() {
-        if let Some(reference) = serialized_object_reference(value, by_document) {
-            return Ok(reference);
-        }
-        return Err("nested struct value not supported".into());
+        return serialized_object_reference(value, by_document);
     }
     if value.as_vec().is_some() {
         return Err("serialized arrays not supported".into());
@@ -281,20 +277,31 @@ fn serialized_value(
 }
 
 /// Resolve Unity's serialized PPtr shape without mistaking nested structs for references.
-fn serialized_object_reference(value: &Yaml, by_document: &HashMap<i64, i64>) -> Option<Value> {
-    let hash = value.as_hash()?;
+fn serialized_object_reference(
+    value: &Yaml,
+    by_document: &HashMap<i64, i64>,
+) -> Result<Value, String> {
     let valid_key = |key: &Yaml| matches!(key.as_str(), Some("fileID" | "guid" | "type"));
-    if !hash.contains_key(&Yaml::String("fileID".into())) || !hash.keys().all(valid_key) {
-        return None;
+    let (Some(hash), Some(file_id)) = (
+        value.as_hash().filter(|hash| hash.keys().all(valid_key)),
+        value["fileID"].as_i64(),
+    ) else {
+        return Err("nested struct value not supported".into());
+    };
+    if file_id == 0 {
+        return Ok(Value::Null);
     }
-    let file_id = value["fileID"].as_i64()?;
-    Some(if file_id == 0 {
-        Value::Null
-    } else {
-        by_document
-            .get(&file_id)
-            .map_or(Value::Null, |&obj_id| Value::Ref(obj_id as u32))
-    })
+    // Prefab expansion remaps only pointers without a guid key. Even a malformed
+    // GUID must not turn an asset's fileID into a scene document lookup.
+    if let Some(guid) = hash.get(&Yaml::String("guid".into())) {
+        let guid = guid.as_str().unwrap_or("<invalid>");
+        return Err(format!(
+            "external PPtr not supported (guid {guid}, fileID {file_id})"
+        ));
+    }
+    Ok(by_document
+        .get(&file_id)
+        .map_or(Value::Null, |&obj_id| Value::Ref(obj_id as u32)))
 }
 
 /// Heap identity of a managed value, shared with the host's `object_index`.
@@ -306,10 +313,10 @@ fn value_id(v: &Value) -> Option<i64> {
 }
 
 /// The Unity fileID of the GameObject owning a component document.
-fn scene_component_owner(doc: &ksp_assets::unity::Document) -> Option<i64> {
+fn scene_component_owner(scene: &Scene, doc: &ksp_assets::unity::Document) -> Option<i64> {
     let key = doc.data.as_hash()?.keys().next()?.as_str()?;
-    let owner = doc.data[key]["m_GameObject"]["fileID"].as_i64()?;
-    (owner != 0).then_some(owner)
+    let owner = scene.resolve_local(&doc.data[key]["m_GameObject"])?;
+    (owner.class_id == 1).then_some(owner.file_id)
 }
 
 /// GUID → script file name (via the asset index) → TypeDef full name.
@@ -592,6 +599,29 @@ mod tests {
         };
         let mut rt = runtime();
         let report = bind_scene(&mut rt, &scene, &graph, &index).unwrap();
+
+        // The same behaviour links a local RectTransform and an external prefab.
+        let (id, _, dialog) = report
+            .behaviours
+            .iter()
+            .find(|(_, name, _)| name.as_ref() == "PopupDialogController")
+            .expect("PopupDialogController must resolve");
+        let mono = &scene.document(*id).unwrap().data["MonoBehaviour"];
+        let canvas = scene.resolve_local(&mono["popupDialogCanvas"]).unwrap();
+        let handle = rt.host(|host| host.instance_handles[&canvas.file_id]);
+        assert_eq!(
+            rt.field_value(dialog, "popupDialogCanvas").unwrap(),
+            Some(Value::Ref(handle as u32))
+        );
+        let guid = mono["popupDialogBase"]["guid"].as_str().unwrap();
+        assert_eq!(
+            rt.field_is_null(dialog, "popupDialogBase").unwrap(),
+            Some(true)
+        );
+        assert!(report.notes.iter().any(|note| {
+            note.contains(&format!("document {id}: field popupDialogBase: external"))
+                && note.contains(guid)
+        }));
 
         // Every CanvasPixelPerfectHandler in the scene serializes a `canvas`
         // reference to a concrete Canvas document; the bound field must hold
