@@ -199,6 +199,40 @@ mod swapchain_tests {
     use super::*;
     use winit::dpi::PhysicalSize;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Windows desktop and a Vulkan presentation queue"]
+    #[allow(deprecated)]
+    fn recreate_after_present_reuses_render_pass_and_shuts_down() {
+        use winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows};
+
+        let events = EventLoop::builder().with_any_thread(true).build().unwrap();
+        let window = events
+            .create_window(
+                Window::default_attributes()
+                    .with_visible(false)
+                    .with_inner_size(PhysicalSize::new(320, 240)),
+            )
+            .unwrap();
+        let mut renderer = WindowDevice::new(Arc::new(window)).unwrap();
+        let pass = renderer.render_pass;
+        assert_ne!(pass, vk::RenderPass::null());
+        for _ in 0..2 {
+            for _ in 0..FRAMES_IN_FLIGHT {
+                assert_eq!(
+                    renderer.present_clear([0.0; 4]).unwrap(),
+                    FrameStatus::Presented
+                );
+            }
+            renderer.resize();
+            renderer.recreate().unwrap();
+            assert!(!renderer.needs_resize);
+            assert_eq!(renderer.render_pass, pass);
+        }
+        renderer.present_clear([0.0; 4]).unwrap();
+        drop(renderer);
+    }
+
     #[test]
     fn fixed_extent_defers_until_surface_recovers() {
         let size = PhysicalSize::new(800, 600);
@@ -650,6 +684,14 @@ impl WindowDevice {
         self.extent = vk::Extent2D::default();
         self.format = vk::Format::UNDEFINED;
     }
+    fn destroy_render_pass(&mut self) {
+        if self.render_pass != vk::RenderPass::null() {
+            unsafe { self.device.destroy_render_pass(self.render_pass, None) };
+            self.render_pass = vk::RenderPass::null();
+            self.render_pass_format = vk::Format::UNDEFINED;
+        }
+    }
+
     fn recreate(&mut self) -> Result<(), WindowError> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -718,16 +760,13 @@ impl WindowDevice {
             .composite_alpha(alpha)
             .present_mode(vk::PresentModeKHR::FIFO)
             .clipped(true);
-        unsafe {
-            // 3.4: don't stall the whole device. We only need the frames that
-            // are still in flight to finish before destroying the swapchain
-            // and depth resources they reference. Wait on the in-flight fences
-            // and reset the slot counter so frame_sync stays consistent.
-            let fences: Vec<vk::Fence> = self.frame_sync.iter().map(|s| s.fence).collect();
-            self.device.wait_for_fences(&fences, true, u64::MAX)?;
+        if self.swapchain != vk::SwapchainKHR::null() {
+            // Frame fences cover drawing, not presentation's waits on render_finished.
+            // Both operations use this queue. Drain it before retiring the old swapchain.
+            unsafe { self.device.queue_wait_idle(self.queue) }?;
+            self.destroy_swapchain();
             self.frame_slot = 0;
         }
-        self.destroy_swapchain();
         self.swapchain = unsafe { self.swapchain_loader.create_swapchain(&info, None) }?;
         self.images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain) }?;
         for &image in &self.images {
@@ -884,10 +923,7 @@ impl WindowDevice {
         let format_changed =
             self.render_pass_format != chosen.format || self.render_pass == vk::RenderPass::null();
         if format_changed {
-            if self.render_pass != vk::RenderPass::null() {
-                unsafe { self.device.destroy_render_pass(self.render_pass, None) };
-                self.render_pass = vk::RenderPass::null();
-            }
+            self.destroy_render_pass();
             self.render_pass = unsafe {
                 self.device.create_render_pass(
                     &vk::RenderPassCreateInfo::default()
@@ -1214,6 +1250,7 @@ impl Drop for WindowDevice {
             let _ = self.device.device_wait_idle();
             self.destroy_swapchain();
             self.scenes.clear();
+            self.destroy_render_pass();
             for slot in &mut self.frame_sync {
                 if slot.fence != vk::Fence::null() {
                     self.device.destroy_fence(slot.fence, None);

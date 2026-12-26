@@ -51,6 +51,14 @@ fn null_and_missing_local_references_stay_null() {
 }
 
 #[test]
+fn invalid_managed_ids_do_not_wrap_into_live_references() {
+    for invalid in [0, -1, i64::from(u32::MAX) + 2] {
+        let docs = HashMap::from([(42, invalid)]);
+        assert!(serialized_object_reference(&yaml("{fileID: 42}"), &docs).is_err());
+    }
+}
+
+#[test]
 fn external_owner_does_not_attach_a_component_to_a_local_game_object() {
     let input = "--- !u!1 &42\nGameObject: {}\n--- !u!114 &43\nMonoBehaviour:\n  m_GameObject: {fileID: 42, guid: abcdef0123456789abcdef0123456789, type: 3}\n";
     let scene = Scene::from_documents(parse(input).unwrap()).unwrap();

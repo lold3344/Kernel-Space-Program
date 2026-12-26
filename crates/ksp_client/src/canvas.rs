@@ -11,7 +11,7 @@ fn ksp_font() -> Option<std::path::PathBuf> {
     .find(|p| p.is_file())
 }
 
-fn windows_font(id: usize) -> Option<std::path::PathBuf> {
+pub(crate) fn windows_font(id: usize) -> Option<std::path::PathBuf> {
     let windir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
@@ -567,6 +567,90 @@ MonoBehaviour:
         SceneAssets::collect(&documents, &GuidIndex::default(), |_, _| {}).unwrap()
     }
 
+    fn camera_scene(mode: i64, reference: &str) -> SceneAssets {
+        let mut input = SCENE
+            .replace(
+                "m_Name: ScreenCanvas",
+                "m_Name: ScreenCanvas\n  m_Layer: 31",
+            )
+            .replacen(
+                "m_RenderMode: 0",
+                &format!("m_RenderMode: {mode}\n  m_Camera: {reference}"),
+                1,
+            );
+        input.push_str(
+            r#"--- !u!1 &9
+GameObject:
+  m_Name: View
+  m_IsActive: 1
+  m_Component:
+  - component: {fileID: 109}
+  - component: {fileID: 301}
+  - component: {fileID: 302}
+--- !u!4 &109
+Transform:
+  m_GameObject: {fileID: 9}
+  m_Father: {fileID: 0}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+"#,
+        );
+        for (id, mask) in [(301, 1), (302, i32::MIN)] {
+            input.push_str(&format!(
+                r#"--- !u!20 &{id}
+Camera:
+  m_GameObject: {{fileID: 9}}
+  m_Enabled: 1
+  m_CullingMask: {{m_Bits: {mask}}}
+  m_ClearFlags: 2
+  m_BackGroundColor: {{r: 0, g: 0, b: 0, a: 1}}
+  m_Depth: 0
+  orthographic: 1
+  orthographic size: 5
+  field of view: 60
+  near clip plane: 0.1
+  far clip plane: 100
+"#
+            ));
+        }
+        let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
+        SceneAssets::collect(&scene, &GuidIndex::default(), |_, _| {}).unwrap()
+    }
+
+    fn collected_ids(source: &SceneAssets) -> Vec<i64> {
+        Canvas::collect_with_fonts(source, &GuidIndex::default(), [])
+            .elements
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    #[test]
+    fn camera_canvas_uses_only_its_assigned_camera_and_canvas_layer() {
+        let masked = camera_scene(1, "{fileID: 301}");
+        assert!(collected_ids(&masked).is_empty());
+        let mut visible = camera_scene(1, "{fileID: 302}");
+        assert_eq!(collected_ids(&visible), [202]);
+        visible.cameras[1].enabled = false;
+        assert!(collected_ids(&visible).is_empty());
+        visible.cameras[1].enabled = true;
+        visible.cameras[1].active_in_hierarchy = false;
+        assert!(collected_ids(&visible).is_empty());
+    }
+
+    #[test]
+    fn overlay_and_unassigned_camera_canvases_do_not_require_a_camera() {
+        for (mode, reference) in [(0, "{fileID: 301}"), (1, "{fileID: 0}")] {
+            let mut source = camera_scene(mode, reference);
+            source.cameras.clear();
+            assert_eq!(collected_ids(&source), [202]);
+        }
+        for reference in ["{fileID: 999}", "{fileID: 302, guid: external}"] {
+            assert!(collected_ids(&camera_scene(1, reference)).is_empty());
+        }
+    }
+
     #[test]
     fn nested_world_canvas_contributes_layout_but_not_the_viewport() {
         let scene = SCENE
@@ -585,7 +669,7 @@ MonoBehaviour:
         let scene = Scene::from_documents(unity::parse(&scene).unwrap()).unwrap();
         let index = GuidIndex::default();
         let source = SceneAssets::collect(&scene, &index, |_, _| {}).unwrap();
-        let canvas = Canvas::collect(&source, &index);
+        let canvas = Canvas::collect_with_fonts(&source, &index, []);
         let text = canvas.elements.iter().find(|e| e.id == 208).unwrap();
         let layout = |id| {
             let rt = &scene.document(id).unwrap().data["RectTransform"];
@@ -733,7 +817,7 @@ MonoBehaviour:
     #[test]
     fn collect_keeps_only_active_screen_canvas_descendants() {
         let source = assets();
-        let canvas = Canvas::collect(&source, &GuidIndex::default());
+        let canvas = Canvas::collect_with_fonts(&source, &GuidIndex::default(), []);
         assert_eq!(canvas.elements.len(), 1);
         assert!(
             matches!(canvas.elements[0].graphic, Graphic::Text(ref text, _, _) if text == "screen")
@@ -752,9 +836,197 @@ MonoBehaviour:
             .find(|component| component.file_id == 205)
             .unwrap()
             .enabled = Some(false);
-        let canvas = Canvas::collect(&disabled_canvas, &ksp_assets::guid::GuidIndex::default());
+        let canvas = Canvas::collect_with_fonts(&disabled_canvas, &GuidIndex::default(), []);
         assert_eq!(canvas.elements.len(), 1);
         assert!(!canvas.elements.iter().any(|element| element.id == 206));
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use ksp_assets::unity::{self, Scene};
+    use std::fmt::Write;
+
+    fn fixture() -> String {
+        let mut yaml = String::new();
+        for id in 1..=3 {
+            let parent = if id == 1 { 0 } else { 101 };
+            let children = if id == 1 {
+                "[{fileID: 102}, {fileID: 103}]"
+            } else {
+                "[]"
+            };
+            let fitter = if id == 1 {
+                "\n  - component: {fileID: 301}"
+            } else {
+                ""
+            };
+            writeln!(
+                yaml,
+                r#"--- !u!1 &{id}
+GameObject:
+  m_Name: Node{id}
+  m_IsActive: 1
+  m_Component:
+  - component: {{fileID: 10{id}}}
+  - component: {{fileID: 20{id}}}{fitter}
+--- !u!224 &10{id}
+RectTransform:
+  m_GameObject: {{fileID: {id}}}
+  m_Father: {{fileID: {parent}}}
+  m_Children: {children}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_AnchorMin: {{x: 0, y: 1}}
+  m_AnchorMax: {{x: 0, y: 1}}
+  m_AnchoredPosition: {{x: 0, y: 0}}
+  m_SizeDelta: {{x: 104, y: 60}}
+  m_Pivot: {{x: 0.25, y: 0.75}}"#
+            )
+            .unwrap();
+        }
+        for (id, owner, script, fields) in [
+            (
+                201,
+                1,
+                -405508275,
+                "m_Padding: {m_Left: 7, m_Right: 9, m_Top: 3, m_Bottom: 5}\n  m_Spacing: 4\n  m_ChildAlignment: 4\n  m_ChildForceExpandWidth: 0\n  m_ChildForceExpandHeight: 0",
+            ),
+            (301, 1, 1741964061, "m_HorizontalFit: 0\n  m_VerticalFit: 0"),
+            (
+                202,
+                2,
+                1679637790,
+                "m_MinWidth: 10\n  m_PreferredWidth: 20\n  m_MinHeight: 8\n  m_PreferredHeight: 16",
+            ),
+            (
+                203,
+                3,
+                1679637790,
+                "m_MinWidth: 20\n  m_PreferredWidth: 40\n  m_MinHeight: 12\n  m_PreferredHeight: 24",
+            ),
+        ] {
+            writeln!(
+                yaml,
+                r#"--- !u!114 &{id}
+MonoBehaviour:
+  m_GameObject: {{fileID: {owner}}}
+  m_Enabled: 1
+  m_Script: {{guid: d3e719b59ab71ba3f6b398058c866280, fileID: {script}}}
+  {fields}"#
+            )
+            .unwrap();
+        }
+        yaml
+    }
+
+    fn resolve(yaml: &str) -> HashMap<i64, RectTransformLayout> {
+        let scene = Scene::from_documents(unity::parse(yaml).unwrap()).unwrap();
+        let assets = SceneAssets::collect(&scene, &GuidIndex::default(), |_, _| {}).unwrap();
+        let nodes = assets
+            .graph
+            .nodes
+            .iter()
+            .map(|n| (n.game_object_id, n))
+            .collect();
+        fitted_layouts(&assets, &nodes)
+    }
+
+    fn bounds(layouts: &HashMap<i64, RectTransformLayout>, child: i64) -> [f64; 4] {
+        let size = layouts[&101].size_delta;
+        let r = layouts[&child].rect(Rect {
+            min: [0.; 2],
+            max: size,
+        });
+        [
+            r.min[0],
+            size[1] - r.max[1],
+            r.max[0] - r.min[0],
+            r.max[1] - r.min[1],
+        ]
+    }
+
+    #[test]
+    fn fixed_row_aligns_inside_asymmetric_padding_and_preserves_child_pivots() {
+        let layouts = resolve(&fixture());
+        assert_eq!(layouts[&102].pivot, [0.25, 0.75]);
+        assert_eq!(bounds(&layouts, 102), [19., 21., 20., 16.]);
+        assert_eq!(bounds(&layouts, 103), [43., 17., 40., 24.]);
+        let right = resolve(&fixture().replace("m_ChildAlignment: 4", "m_ChildAlignment: 8"));
+        assert_eq!(bounds(&right, 102), [31., 39., 20., 16.]);
+        assert_eq!(bounds(&right, 103), [55., 31., 40., 24.]);
+    }
+
+    #[test]
+    fn fitter_sums_width_with_one_gap_and_uses_the_tallest_child() {
+        let minimum = resolve(&fixture().replace("Fit: 0", "Fit: 1"));
+        assert_eq!(minimum[&101].size_delta, [50., 20.]);
+        assert_eq!(bounds(&minimum, 102), [7., 3., 10., 12.]);
+        assert_eq!(bounds(&minimum, 103), [21., 3., 20., 12.]);
+        let preferred = resolve(&fixture().replace("Fit: 0", "Fit: 2"));
+        assert_eq!(preferred[&101].size_delta, [80., 32.]);
+        assert_eq!(bounds(&preferred, 102), [7., 7., 20., 16.]);
+        assert_eq!(bounds(&preferred, 103), [31., 3., 40., 24.]);
+    }
+
+    #[test]
+    fn inactive_or_ignored_items_do_not_contribute_a_gap_or_height() {
+        let yaml = fixture().replace("Fit: 0", "Fit: 2");
+        for input in [
+            yaml.replace("Node3\n  m_IsActive: 1", "Node3\n  m_IsActive: 0"),
+            yaml.replace("m_MinWidth: 20", "m_IgnoreLayout: 1\n  m_MinWidth: 20"),
+        ] {
+            let layouts = resolve(&input);
+            assert!(!layouts.contains_key(&103));
+            assert_eq!(layouts[&101].size_delta, [36., 24.]);
+            assert_eq!(bounds(&layouts, 102), [7., 3., 20., 16.]);
+        }
+    }
+
+    #[test]
+    fn row_interpolates_to_preferred_before_sharing_surplus_by_weight() {
+        let yaml = fixture()
+            .replace("m_MinWidth: 10", "m_FlexibleWidth: 1\n  m_MinWidth: 10")
+            .replace("m_MinWidth: 20", "m_FlexibleWidth: 3\n  m_MinWidth: 20");
+        let narrow = resolve(&yaml.replace("x: 104", "x: 65"));
+        assert_eq!(bounds(&narrow, 102), [7., 21., 15., 16.]);
+        assert_eq!(bounds(&narrow, 103), [26., 17., 30., 24.]);
+        let wide = resolve(&yaml);
+        assert_eq!(bounds(&wide, 102), [7., 21., 26., 16.]);
+        assert_eq!(bounds(&wide, 103), [37., 17., 58., 24.]);
+    }
+
+    #[test]
+    fn unsupported_rows_leave_every_serialized_transform_alone() {
+        for (field, replacement) in [
+            ("m_HorizontalFit: 0", "m_HorizontalFit: 3"),
+            ("m_Spacing: 4", "m_Spacing: invalid"),
+            ("m_MinHeight: 12", "m_MinHeight: -1"),
+            ("m_ChildAlignment: 4", "m_ChildAlignment: 9"),
+            ("m_ChildAlignment: 4", "m_ChildControlWidth: 0"),
+            ("m_ChildAlignment: 4", "m_ChildScaleHeight: 1"),
+            ("m_AnchorMax: {x: 0", "m_AnchorMax: {x: 1"),
+            ("fileID: 103}]", "fileID: 102}]"),
+        ] {
+            assert!(
+                resolve(&fixture().replace(field, replacement)).is_empty(),
+                "{replacement}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_minimum_fit_keeps_the_fixed_width_and_stacks_in_order() {
+        let yaml = fixture()
+            .replace("-405508275", "1297475563")
+            .replace("m_VerticalFit: 0", "m_VerticalFit: 1");
+        let layouts = resolve(&yaml);
+        assert_eq!(layouts[&101].size_delta, [104., 32.]);
+        assert_eq!(bounds(&layouts, 102), [7., 3., 88., 8.]);
+        assert_eq!(bounds(&layouts, 103), [7., 15., 88., 12.]);
+        assert!(resolve(&yaml.replace("m_VerticalFit: 1", "m_VerticalFit: 2")).is_empty());
     }
 }
 
@@ -887,15 +1159,211 @@ pub struct Canvas {
     pub diagnostics: Vec<String>,
 }
 
-// Settings uses a fixed-width VerticalLayoutGroup with a minimum-height
-// ContentSizeFitter. Resolve driven transforms before walking any graphic's chain.
-fn fitted_vertical_layouts(
+const HORIZONTAL_GROUP: i64 = -405508275;
+const VERTICAL_GROUP: i64 = 1297475563;
+const CONTENT_FITTER: i64 = 1741964061;
+const LAYOUT_ELEMENT: i64 = 1679637790;
+
+type LayoutScripts<'a> = HashMap<(i64, i64), &'a yaml_rust2::Yaml>;
+
+fn layout_number(value: &yaml_rust2::Yaml) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|n| n as f64))
+        .filter(|n| n.is_finite())
+}
+
+fn layout_flag(value: &yaml_rust2::Yaml, default: bool) -> Option<bool> {
+    match value {
+        yaml_rust2::Yaml::BadValue => Some(default),
+        yaml_rust2::Yaml::Integer(0) => Some(false),
+        yaml_rust2::Yaml::Integer(1) => Some(true),
+        _ => value.as_bool(),
+    }
+}
+
+struct HorizontalItem {
+    id: i64,
+    layout: RectTransformLayout,
+    min: [f64; 2],
+    preferred: [f64; 2],
+    flexible: [f64; 2],
+}
+
+impl HorizontalItem {
+    fn read(id: i64, raw: &yaml_rust2::Yaml, element: &yaml_rust2::Yaml) -> Option<Self> {
+        let axis = |min, preferred, flexible| {
+            let min = layout_number(min).filter(|n| *n >= 0.)?;
+            let optional = |v: &yaml_rust2::Yaml| {
+                if v.is_badvalue() {
+                    Some(-1.)
+                } else {
+                    layout_number(v)
+                }
+            };
+            Some((
+                min,
+                optional(preferred)?.max(min),
+                optional(flexible)?.max(0.),
+            ))
+        };
+        let (w, pw, fw) = axis(
+            &element["m_MinWidth"],
+            &element["m_PreferredWidth"],
+            &element["m_FlexibleWidth"],
+        )?;
+        let (h, ph, fh) = axis(
+            &element["m_MinHeight"],
+            &element["m_PreferredHeight"],
+            &element["m_FlexibleHeight"],
+        )?;
+        Some(Self {
+            id,
+            layout: RectTransformLayout::from_yaml(raw).ok()?,
+            min: [w, h],
+            preferred: [pw, ph],
+            flexible: [fw, fh],
+        })
+    }
+}
+
+// Only commit a group after all participating children have supplied usable sizes.
+fn horizontal_layout(
+    assets: &SceneAssets,
+    nodes: &HashMap<i64, &ksp_assets::scene_graph::Node>,
+    scripts: &LayoutScripts<'_>,
+    go: i64,
+) -> Option<Vec<(i64, RectTransformLayout)>> {
+    let node = nodes.get(&go).filter(|n| n.active_in_hierarchy)?;
+    let rt = node.rect_transform.as_ref()?;
+    let mut parent = RectTransformLayout::from_yaml(rt).ok()?;
+    let group = scripts.get(&(go, HORIZONTAL_GROUP))?;
+    if parent.anchor_min != parent.anchor_max
+        || scripts.contains_key(&(go, VERTICAL_GROUP))
+        || !layout_flag(&group["m_ChildControlWidth"], true)?
+        || !layout_flag(&group["m_ChildControlHeight"], true)?
+        || layout_flag(&group["m_ChildScaleWidth"], false)?
+        || layout_flag(&group["m_ChildScaleHeight"], false)?
+    {
+        return None;
+    }
+    let expand_width = layout_flag(&group["m_ChildForceExpandWidth"], true)?;
+    let expand_height = layout_flag(&group["m_ChildForceExpandHeight"], true)?;
+    let alignment = match &group["m_ChildAlignment"] {
+        yaml_rust2::Yaml::BadValue => 0,
+        value => value.as_i64().filter(|n| (0..=8).contains(n))?,
+    };
+    let align_x = (alignment % 3) as f64 * 0.5;
+    let align_y = (alignment / 3) as f64 * 0.5;
+    let padding = &group["m_Padding"];
+    if !padding.is_badvalue() && padding.as_hash().is_none() {
+        return None;
+    }
+    let offset = |v: &yaml_rust2::Yaml| {
+        if v.is_badvalue() {
+            Some(0.)
+        } else {
+            layout_number(v)
+        }
+    };
+    let left = offset(&padding["m_Left"])?;
+    let right = offset(&padding["m_Right"])?;
+    let top = offset(&padding["m_Top"])?;
+    let bottom = offset(&padding["m_Bottom"])?;
+    let spacing = offset(&group["m_Spacing"])?;
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for child in rt["m_Children"].as_vec()? {
+        let doc = assets.documents.resolve_local(child)?;
+        let raw = &doc.data["RectTransform"];
+        let owner = raw["m_GameObject"]["fileID"].as_i64()?;
+        let child_node = nodes.get(&owner)?;
+        if child_node.parent != Some(node.transform_id) || !seen.insert(doc.file_id) {
+            return None;
+        }
+        if !child_node.active_in_hierarchy {
+            continue;
+        }
+        let element = scripts.get(&(owner, LAYOUT_ELEMENT))?;
+        if layout_flag(&element["m_IgnoreLayout"], false)? {
+            continue;
+        }
+        if scripts.contains_key(&(owner, HORIZONTAL_GROUP))
+            || scripts.contains_key(&(owner, VERTICAL_GROUP))
+        {
+            return None;
+        }
+        let mut item = HorizontalItem::read(doc.file_id, raw, element)?;
+        if expand_width {
+            item.flexible[0] = item.flexible[0].max(1.);
+        }
+        items.push(item);
+    }
+    if items.is_empty() {
+        return None;
+    }
+    if layout_flag(&group["m_ReverseArrangement"], false)? {
+        items.reverse();
+    }
+    let fixed = left + right + spacing * (items.len() - 1) as f64;
+    let min_w = fixed + items.iter().map(|i| i.min[0]).sum::<f64>();
+    let pref_w = fixed + items.iter().map(|i| i.preferred[0]).sum::<f64>();
+    let min_h = top + bottom + items.iter().map(|i| i.min[1]).fold(0., f64::max);
+    let pref_h = top + bottom + items.iter().map(|i| i.preferred[1]).fold(0., f64::max);
+    if let Some(fitter) = scripts.get(&(go, CONTENT_FITTER)) {
+        let fit = |field: &str, original, min, preferred| match fitter[field].as_i64()? {
+            0 => Some(original),
+            1 => Some(min),
+            2 => Some(preferred),
+            _ => None,
+        };
+        parent.size_delta = [
+            fit("m_HorizontalFit", parent.size_delta[0], min_w, pref_w)?,
+            fit("m_VerticalFit", parent.size_delta[1], min_h, pref_h)?,
+        ];
+    }
+    let [width, height] = parent.size_delta;
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return None;
+    }
+    // Interpolate minimum to preferred widths, then distribute any surplus by weight.
+    let fraction = if pref_w > min_w {
+        ((width - min_w) / (pref_w - min_w)).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let surplus = (width - pref_w).max(0.);
+    let weight = items.iter().map(|i| i.flexible[0]).sum::<f64>();
+    let mut x = left + if weight == 0. { surplus * align_x } else { 0. };
+    let available_h = height - top - bottom;
+    let mut result = vec![(node.transform_id, parent)];
+    for item in items {
+        let mut w = item.min[0] + fraction * (item.preferred[0] - item.min[0]);
+        if weight > 0. {
+            w += surplus * (item.flexible[0] / weight);
+        }
+        let h = if expand_height || item.flexible[1] > 0. {
+            available_h.max(item.min[1])
+        } else {
+            available_h.clamp(item.min[1], item.preferred[1])
+        };
+        let y = top + (available_h - h) * align_y;
+        let mut layout = item.layout;
+        layout.anchor_min = [0., 1.];
+        layout.anchor_max = [0., 1.];
+        layout.size_delta = [w, h];
+        layout.anchored_position = [x + w * layout.pivot[0], -y - h * (1. - layout.pivot[1])];
+        result.push((item.id, layout));
+        x += w + spacing;
+    }
+    Some(result)
+}
+
+// Resolve driven transforms before walking any graphic's chain.
+fn fitted_layouts(
     assets: &SceneAssets,
     nodes: &HashMap<i64, &ksp_assets::scene_graph::Node>,
 ) -> HashMap<i64, RectTransformLayout> {
-    const VERTICAL_GROUP: i64 = 1297475563;
-    const CONTENT_FITTER: i64 = 1741964061;
-    const LAYOUT_ELEMENT: i64 = 1679637790;
     let mut scripts = HashMap::new();
     for component in &assets.ui.components {
         if component.class_id != 114 || component.enabled != Some(true) {
@@ -904,7 +1372,7 @@ fn fitted_vertical_layouts(
         let data = &component.raw["MonoBehaviour"];
         let script = &data["m_Script"];
         if script["guid"].as_str() == Some("d3e719b59ab71ba3f6b398058c866280")
-            && let Some(id @ (VERTICAL_GROUP | CONTENT_FITTER | LAYOUT_ELEMENT)) =
+            && let Some(id @ (HORIZONTAL_GROUP | VERTICAL_GROUP | CONTENT_FITTER | LAYOUT_ELEMENT)) =
                 script["fileID"].as_i64()
             && let Some(owner) = &component.game_object
         {
@@ -913,6 +1381,13 @@ fn fitted_vertical_layouts(
     }
     let mut layouts = HashMap::new();
     for (&(go, kind), &group) in &scripts {
+        if kind == HORIZONTAL_GROUP {
+            if let Some(row) = horizontal_layout(assets, nodes, &scripts, go) {
+                layouts.extend(row);
+            }
+            continue;
+        }
+        // Preserve the fixed-width, minimum-height vertical fitter path.
         if kind != VERTICAL_GROUP {
             continue;
         }
@@ -992,14 +1467,51 @@ fn fitted_vertical_layouts(
     layouts
 }
 
+fn camera_sees_canvas(
+    reference: &yaml_rust2::Yaml,
+    layer: u8,
+    cameras: &[ksp_assets::scene_graph::Camera],
+) -> bool {
+    // An unassigned screen camera falls back to overlay. Never resolve an
+    // external or dangling reference against an unrelated local camera.
+    if reference.is_badvalue() {
+        return true;
+    }
+    if !reference["guid"].is_badvalue() {
+        return false;
+    }
+    match reference["fileID"].as_i64() {
+        Some(0) => true,
+        Some(id) => cameras.iter().any(|camera| {
+            camera.component_id == id
+                && camera.enabled
+                && camera.active_in_hierarchy
+                && camera.culling_mask & (1_u32 << layer) != 0
+        }),
+        None => false,
+    }
+}
+
 impl Canvas {
     pub fn collect(assets: &SceneAssets, index: &GuidIndex) -> Self {
+        Self::collect_with_fonts(
+            assets,
+            index,
+            [ksp_font(), windows_font(0), windows_font(2)],
+        )
+    }
+
+    fn collect_with_fonts(
+        assets: &SceneAssets,
+        index: &GuidIndex,
+        candidates: impl IntoIterator<Item = Option<std::path::PathBuf>>,
+    ) -> Self {
         let mut result = Self::default();
         // Ensure at least one font is available: TMP and Unity text always
         // end up on the same atlas; the KSP bundled Calibri covers most
         // serialized references, with Windows system fonts as fallback.
         let mut font_idx = None;
-        for candidate in [ksp_font(), windows_font(0), windows_font(2)] {
+        for candidate in candidates {
             if let Some(path) = candidate
                 && let Ok(glyphs) = Glyphs::load(&path)
             {
@@ -1035,7 +1547,11 @@ impl Canvas {
             .map(|node| (node.game_object_id, node))
             .collect();
 
-        // Canvas map: GameObject file_id → (enabled and active, is_world_space, sort_order).
+        enum CanvasTarget {
+            Hidden,
+            World,
+            Screen(i64),
+        }
         let canvases: HashMap<_, _> = assets
             .ui
             .components
@@ -1044,17 +1560,23 @@ impl Canvas {
             .filter_map(|c| {
                 let raw = &c.raw["Canvas"];
                 let go_id = c.game_object.as_ref()?.file_id;
-                Some((
-                    go_id,
-                    (
-                        c.enabled == Some(true)
-                            && nodes
-                                .get(&go_id)
-                                .is_some_and(|node| node.active_in_hierarchy),
-                        raw["m_RenderMode"].as_i64() == Some(2),
-                        raw["m_SortingOrder"].as_i64().unwrap_or(0),
-                    ),
-                ))
+                let node = nodes.get(&go_id)?;
+                let target = if c.enabled != Some(true) || !node.active_in_hierarchy {
+                    CanvasTarget::Hidden
+                } else if raw["m_RenderMode"].as_i64() == Some(2) {
+                    CanvasTarget::World
+                } else if raw["m_RenderMode"].as_i64() == Some(1)
+                    && !camera_sees_canvas(&raw["m_Camera"], node.layer, &assets.cameras)
+                {
+                    result.diagnostics.push(format!(
+                        "Canvas {} culled by camera binding on layer {}",
+                        c.file_id, node.layer
+                    ));
+                    CanvasTarget::Hidden
+                } else {
+                    CanvasTarget::Screen(raw["m_SortingOrder"].as_i64().unwrap_or(0))
+                };
+                Some((go_id, target))
             })
             .collect();
 
@@ -1105,7 +1627,7 @@ impl Canvas {
             })
             .collect();
 
-        let fitted = fitted_vertical_layouts(assets, &nodes);
+        let fitted = fitted_layouts(assets, &nodes);
         let mut sorted = Vec::new();
         let mut textures = HashMap::new();
         let mut fonts = HashMap::new();
@@ -1118,7 +1640,7 @@ impl Canvas {
         // diagnose whether we're missing Text/Button/Image in the scene.
         let mut unknown_kinds: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for component in &assets.ui.components {
+        'graphics: for component in &assets.ui.components {
             // Skip non-graphic components (CanvasRenderer, layout helpers,
             // event handlers). Only Text/Button/Image/RawImage produce pixels.
             if !matches!(
@@ -1185,16 +1707,13 @@ impl Canvas {
                     break None;
                 }
                 let parent = rt["m_Father"]["fileID"].as_i64().filter(|id| *id != 0);
-                if let Some(&(enabled, world, sort)) = canvases.get(go) {
-                    if !enabled {
-                        break None;
+                match canvases.get(go) {
+                    Some(CanvasTarget::Hidden) => {
+                        drop_disabled += 1;
+                        continue 'graphics;
                     }
-                    if !world {
-                        break Some(sort);
-                    }
-                    // A nested world-space Canvas inherits the screen viewport,
-                    // but its RectTransform and sibling order still apply below.
-                    if parent.is_none() {
+                    Some(CanvasTarget::Screen(sort)) => break Some(*sort),
+                    Some(CanvasTarget::World) if parent.is_none() => {
                         if component.kind == ComponentKind::Text {
                             result.diagnostics.push(format!(
                                 "UI text {}: unsupported root World Space Canvas {}",
@@ -1203,6 +1722,8 @@ impl Canvas {
                         }
                         break None;
                     }
+                    // Nested world canvases contribute layout, not a viewport.
+                    Some(CanvasTarget::World) | None => {}
                 }
                 // Collect layout only from RectTransform; plain Transform is pass-through.
                 if *is_rect

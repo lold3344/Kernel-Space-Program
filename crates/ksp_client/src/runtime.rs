@@ -10,8 +10,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use rustydotnet::assembly::Assembly;
+use rustydotnet::b_cursor::Cursor;
 use rustydotnet::heap::Object;
 use rustydotnet::interp::{Vm, VmOptions};
+use rustydotnet::md_tables::{TableId, token_rid, token_table};
+use rustydotnet::signature::{TypeSig, parse_field_sig};
 use rustydotnet::values::Value;
 
 use crate::unity_host::UnityHost;
@@ -126,6 +129,158 @@ impl ScriptRuntime {
     /// must not invoke the VM — the hook re-borrows the host during CIL.
     pub fn host<R>(&self, f: impl FnOnce(&mut UnityHost) -> R) -> R {
         f(&mut self.host.borrow_mut())
+    }
+
+    /// Use the same flattened, parent-first layout as the VM. Never infer an
+    /// array type from its contents (an empty sequence has no such evidence).
+    pub(crate) fn binding_field(
+        &mut self,
+        this: &Value,
+        name: &str,
+    ) -> Result<Option<(usize, Vec<u8>)>, String> {
+        let Value::Ref(id) = this else {
+            return Err("expected managed instance".into());
+        };
+        let Some(Object::Instance { type_token, .. }) = self.vm.heap.get(*id) else {
+            return Err("invalid managed instance".into());
+        };
+        let asm = &self.vm.asm;
+        let layout = self
+            .vm
+            .types
+            .require(asm, token_rid(*type_token))
+            .map_err(|e| e.to_string())?;
+        let mut found = None;
+        for (slot, &rid) in layout.instance_fields.iter().enumerate() {
+            let row = asm.md.field_row(&asm.pe, rid).map_err(|e| e.to_string())?;
+            if row.name == name {
+                if found.is_some() {
+                    return Err("ambiguous inherited field".into());
+                }
+                found = Some((slot, row.signature));
+            }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn write_binding_field(
+        &mut self,
+        this: &Value,
+        slot: usize,
+        value: Value,
+    ) -> Result<(), String> {
+        let Value::Ref(id) = this else {
+            return Err("expected managed instance".into());
+        };
+        self.vm
+            .set_instance_field(*id, slot, value)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn array_element(&self, signature: &[u8]) -> Result<TypeSig, String> {
+        // Only parse flat signatures. In particular, do not recurse through
+        // nested arrays or size a generic argument list from an unchecked blob.
+        match signature {
+            [0x06, 0x1d, 0x02..=0x0e | 0x1c] => (), // Boolean through String, or Object
+            [0x06, 0x1d, 0x12, rest @ ..] => {
+                let mut cursor = Cursor::from_slice(rest);
+                let (raw, width) = cursor.read_compressed_u32_w().map_err(|e| e.to_string())?;
+                let canonical_width = match raw {
+                    0..=0x7f => 1,
+                    0x80..=0x3fff => 2,
+                    _ => 4,
+                };
+                if cursor.remaining() != 0 || width != canonical_width || raw >> 2 > 0x00ff_ffff {
+                    return Err("invalid array class token".into());
+                }
+            }
+            [0x06, 0x1d, ..] => return Err("unsupported array element signature".into()),
+            _ => return Err("expected a managed SZARRAY field".into()),
+        }
+        let mut cursor = Cursor::from_slice(signature);
+        let TypeSig::SzArray(element) = parse_field_sig(&mut cursor).map_err(|e| e.to_string())?
+        else {
+            return Err("invalid SZARRAY signature".into());
+        };
+        if let TypeSig::Class(token) = *element {
+            let table = token_table(token)
+                .filter(|t| matches!(t, TableId::TypeDef | TableId::TypeRef))
+                .ok_or("unsupported array class token")?;
+            self.vm
+                .asm
+                .md
+                .row_offset(table, token_rid(token))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(*element)
+    }
+
+    pub(crate) fn scene_ref_matches(&self, id: u32, element: &TypeSig) -> bool {
+        let host = self.host.borrow();
+        let Some(component) = host.object_index.get(&i64::from(id)) else {
+            return false;
+        };
+        let Some(object @ (Object::Instance { .. } | Object::Handle { .. })) = self.vm.heap.get(id)
+        else {
+            return false;
+        };
+        if component.managed_obj_id != i64::from(id) {
+            return false;
+        }
+        let TypeSig::Class(token) = element else {
+            return *element == TypeSig::Object;
+        };
+        let asm = &self.vm.asm;
+        let expected = token_rid(*token);
+        match token_table(*token) {
+            Some(TableId::TypeDef) => {
+                let Object::Instance { type_token, .. } = object else {
+                    return false;
+                };
+                let mut rid = token_rid(*type_token);
+                for _ in 0..asm.md.rows(TableId::TypeDef) {
+                    if rid == expected {
+                        return true;
+                    }
+                    let Ok(row) = asm.md.typedef_row(&asm.pe, rid) else {
+                        return false;
+                    };
+                    let (TableId::TypeDef, base) = row.extends else {
+                        return false;
+                    };
+                    if base == 0 {
+                        return false;
+                    }
+                    rid = base;
+                }
+                false
+            }
+            Some(TableId::TypeRef) => {
+                let Ok(row) = asm.md.typeref_row(&asm.pe, expected) else {
+                    return false;
+                };
+                match (row.namespace.as_str(), row.name.as_str()) {
+                    ("System" | "UnityEngine", "Object") => true,
+                    ("UnityEngine", "MonoBehaviour") => component.class_id == 114,
+                    ("UnityEngine", "Transform") => matches!(component.class_id, 4 | 224),
+                    ("UnityEngine", name) => {
+                        component.class_id != 114
+                            && component.type_fullname.strip_prefix("UnityEngine.") == Some(name)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn alloc_array(&mut self, elements: Vec<Value>) -> Value {
+        Value::Ref(self.vm.heap.alloc(Object::SzArray(elements)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_object(&self, value: &Value) -> Option<&Object> {
+        self.vm.heap.get(value.as_ref().ok()?)
     }
 
     /// Current value of an instance field by name, or `Ok(None)` when the

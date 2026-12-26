@@ -10,16 +10,15 @@
 //!
 //! Serialized YAML values are written into the managed instance fields by
 //! name: ints/bools/floats/strings directly, object references through the
-//! registry (two passes so references resolve regardless of document order),
-//! everything else left as the zero value the real engine would deserialize
-//! as null/empty — a diagnostic records exactly what was skipped.
-
-// Production wiring into the scene host is a later stage; exercised by tests.
+//! registry (two passes so references resolve regardless of document order).
+//! One-dimensional arrays are validated against their declared element type
+//! before allocation. Unsupported values leave the field untouched with a note.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use ksp_assets::{guid::GuidIndex, scene_graph::SceneGraph, unity::Scene};
+use rustydotnet::signature::TypeSig;
 use rustydotnet::values::Value;
 use yaml_rust2::Yaml;
 
@@ -57,7 +56,7 @@ pub struct BindReport {
     /// OnEnable and Start.
     pub enabled_behaviours: Vec<(i64, Rc<str>, Value)>,
     /// Human-readable notes about classes or fields that could not be bound
-    /// (external scripts, non-scalar serialized values). Never silently
+    /// (external scripts, unsupported or invalid values). Never silently
     /// dropped: the render/scene layer can surface them verbatim.
     pub notes: Vec<String>,
 }
@@ -196,6 +195,7 @@ pub fn bind_scene(
 
     // Second pass: every reference is registered, so serialized fields can
     // now be copied regardless of document order.
+    let mut budget = ArrayBudget::default();
     for (file_id, type_fullname, this) in report.behaviours.clone() {
         let doc = scene
             .document(file_id)
@@ -212,14 +212,11 @@ pub fn bind_scene(
             if RUNTIME_KEYS.contains(&field) || field == "m_Script" {
                 continue;
             }
-            match serialized_value(rt, value, &by_document) {
-                Ok(v) => {
-                    if !rt.set_field(&this, field, v)? {
-                        report.notes.push(format!(
-                            "document {file_id}: {type_fullname} has no field {field}"
-                        ));
-                    }
-                }
+            match bind_field(rt, &this, field, value, &by_document, &mut budget) {
+                Ok(true) => (),
+                Ok(false) => report.notes.push(format!(
+                    "document {file_id}: {type_fullname} has no field {field}"
+                )),
                 Err(reason) => report
                     .notes
                     .push(format!("document {file_id}: field {field}: {reason}")),
@@ -238,6 +235,134 @@ fn lifecycle_eligibility(
     (active, active && enabled)
 }
 
+const MAX_ARRAY_LEN: usize = 65_536;
+const MAX_SCENE_ARRAY_ELEMENTS: usize = 262_144;
+const MAX_SCENE_ARRAY_STRING_BYTES: usize = 8 * 1024 * 1024;
+
+// The VM has no GC. Charge only successful allocations, including one slot
+// per array so repeated empty sequences are bounded as well.
+#[derive(Default)]
+struct ArrayBudget {
+    slots: usize,
+    string_bytes: usize,
+}
+
+fn bind_field(
+    rt: &mut ScriptRuntime,
+    this: &Value,
+    field: &str,
+    value: &Yaml,
+    by_document: &HashMap<i64, i64>,
+    budget: &mut ArrayBudget,
+) -> Result<bool, String> {
+    let Some((slot, signature)) = rt.binding_field(this, field)? else {
+        return Ok(false);
+    };
+    let converted = if let Yaml::Array(items) = value {
+        serialized_array(rt, &signature, items, by_document, budget)
+            .map_err(|reason| format!("serialized array rejected: {reason}"))?
+    } else {
+        match signature.as_slice() {
+            [0x06, 0x14 | 0x1d, ..] => return Err("expected a serialized array".into()),
+            [0x06, 0x02..=0x0e | 0x1c] | [0x06, 0x11 | 0x12 | 0x15, _, ..] => (),
+            _ => return Err("unsupported field signature".into()),
+        }
+        serialized_value(rt, value, by_document)?
+    };
+    rt.write_binding_field(this, slot, converted)?;
+    Ok(true)
+}
+
+fn serialized_array(
+    rt: &mut ScriptRuntime,
+    signature: &[u8],
+    items: &[Yaml],
+    by_document: &HashMap<i64, i64>,
+    budget: &mut ArrayBudget,
+) -> Result<Value, String> {
+    if items.len() > MAX_ARRAY_LEN || items.len() + 1 > MAX_SCENE_ARRAY_ELEMENTS - budget.slots {
+        return Err("array size limit exceeded".into());
+    }
+    let element = rt.array_element(signature)?;
+    let mut values = Vec::with_capacity(items.len());
+    if element == TypeSig::String {
+        let mut bytes = budget.string_bytes;
+        for (index, item) in items.iter().enumerate() {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("element {index}: expected string"))?;
+            if text.len() > MAX_SCENE_ARRAY_STRING_BYTES - bytes {
+                return Err("array string byte limit exceeded".into());
+            }
+            bytes += text.len();
+        }
+        // No managed allocation until every string has passed validation.
+        for item in items {
+            values.push(rt.string(item.as_str().expect("validated string")));
+        }
+        budget.string_bytes = bytes;
+    } else {
+        for (index, item) in items.iter().enumerate() {
+            let value = array_item(rt, &element, item, by_document)
+                .map_err(|reason| format!("element {index}: {reason}"))?;
+            values.push(value);
+        }
+    }
+    budget.slots += items.len() + 1;
+    Ok(rt.alloc_array(values))
+}
+
+fn array_item(
+    rt: &ScriptRuntime,
+    element: &TypeSig,
+    item: &Yaml,
+    by_document: &HashMap<i64, i64>,
+) -> Result<Value, String> {
+    if matches!(element, TypeSig::Class(_) | TypeSig::Object) {
+        let value = serialized_object_reference(item, by_document)?;
+        return match value {
+            Value::Null if item["fileID"].as_i64() == Some(0) => Ok(Value::Null),
+            Value::Null => Err("unresolved local PPtr".into()),
+            Value::Ref(id) if rt.scene_ref_matches(id, element) => Ok(value),
+            _ => Err("incompatible local PPtr type".into()),
+        };
+    }
+    let integer = item.as_i64();
+    let invalid = || format!("expected {element:?} in range");
+    match element {
+        TypeSig::Boolean => match item {
+            Yaml::Boolean(b) => Ok(Value::I4(i32::from(*b))),
+            Yaml::Integer(n @ 0..=1) => Ok(Value::I4(*n as i32)),
+            _ => Err(invalid()),
+        },
+        TypeSig::R4 | TypeSig::R8 => {
+            let number = item
+                .as_f64()
+                .or_else(|| integer.map(|i| i as f64))
+                .ok_or_else(invalid)?;
+            match element {
+                TypeSig::R4 if (number as f32).is_finite() => Ok(Value::R4(number as f32)),
+                TypeSig::R8 if number.is_finite() => Ok(Value::R8(number)),
+                _ => Err(invalid()),
+            }
+        }
+        _ => {
+            let n = integer.ok_or_else(invalid)?;
+            match element {
+                TypeSig::I1 if i8::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::U1 if u8::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::I2 if i16::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::Char | TypeSig::U2 if u16::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::I4 if i32::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::U4 if u32::try_from(n).is_ok() => Ok(Value::I4(n as i32)),
+                TypeSig::I8 => Ok(Value::I8(n)),
+                TypeSig::U8 if n >= 0 => Ok(Value::I8(n)),
+                _ => Err(invalid()),
+            }
+        }
+    }
+}
+
 /// Map one serialized YAML value onto a managed value. Object references
 /// resolve through the registry built in pass one. External assets and
 /// unsupported shapes leave the field at its initial null value with a note.
@@ -251,9 +376,6 @@ fn serialized_value(
     }
     if value.as_hash().is_some() {
         return serialized_object_reference(value, by_document);
-    }
-    if value.as_vec().is_some() {
-        return Err("serialized arrays not supported".into());
     }
     if let Some(b) = value.as_bool() {
         return Ok(Value::I4(b as i32));
@@ -299,9 +421,17 @@ fn serialized_object_reference(
             "external PPtr not supported (guid {guid}, fileID {file_id})"
         ));
     }
-    Ok(by_document
-        .get(&file_id)
-        .map_or(Value::Null, |&obj_id| Value::Ref(obj_id as u32)))
+    if !matches!(value["type"], Yaml::BadValue | Yaml::Integer(0..=3)) {
+        return Err("invalid local PPtr type".into());
+    }
+    let Some(&obj_id) = by_document.get(&file_id) else {
+        return Ok(Value::Null);
+    };
+    let id = u32::try_from(obj_id)
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or("invalid managed object ID")?;
+    Ok(Value::Ref(id))
 }
 
 /// Heap identity of a managed value, shared with the host's `object_index`.
@@ -391,6 +521,7 @@ fn unity_class_name(class_id: i32) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    mod serialized_array_tests;
     mod serialized_reference_tests;
 
     const GAME_OBJECT: &str = "--- !u!1 &10\nGameObject:\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n  m_Name: root\n  m_IsActive: 1\n";
@@ -543,7 +674,7 @@ mod tests {
             .notes
             .iter()
             .filter(|note| {
-                note.contains("nested struct value") || note.contains("serialized arrays")
+                note.contains("nested struct value") || note.contains("serialized array rejected")
             })
             .cloned()
             .collect();
@@ -672,7 +803,7 @@ mod tests {
             report
                 .notes
                 .iter()
-                .any(|n| n.contains("field prefabs") && n.contains("arrays not supported")),
+                .any(|n| n.contains("field prefabs: serialized array rejected")),
             "expected a prefabs note, got: {:?}",
             report.notes
         );
