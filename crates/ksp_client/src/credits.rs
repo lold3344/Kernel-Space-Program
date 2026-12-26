@@ -116,7 +116,9 @@ fn rasterize(
         MiddleLeft | MiddleCenter | MiddleRight => (bottom + top) * 0.5,
         LowerLeft | LowerCenter | LowerRight => bottom,
     };
-    let scale = item.character_size / px;
+    // Legacy TextMesh uses ten font pixels per local unit at characterSize 1.
+    // The glyph metrics already include fontSize; normalizing it away shrinks large fonts.
+    let scale = item.character_size * 0.1;
     let width = ((right - left).ceil() as u32).max(1);
     let height = ((top - bottom).ceil() as u32).max(1);
     if width > 16384 || height > 16384 {
@@ -305,8 +307,8 @@ mod tests {
             assert_eq!(
                 quad[0].pos,
                 [
-                    x * metrics.width as f32 / px,
-                    y * metrics.height as f32 / px,
+                    x * metrics.width as f32 * 0.1,
+                    y * metrics.height as f32 * 0.1,
                     0.0
                 ]
             );
@@ -331,8 +333,9 @@ mod tests {
             let last = vertices[8].pos;
             let short = vertices[12].pos;
             assert!((short[0] - (first[0] + fraction * (last[0] - first[0]))).abs() < 1e-5);
-            assert!((first[1] - short[1] - item.line_spacing).abs() < 1e-5);
-            let expected = ((short[0] - first[0]) * item.font_size as f32).round();
+            let line_height = item.line_spacing * item.font_size as f32 / 10.;
+            assert!((first[1] - short[1] - line_height).abs() < 1e-5);
+            let expected = ((short[0] - first[0]) * 10.).round();
             assert!((vertices[12].uv[0] * texture.width as f32 - expected).abs() < 1e-5);
         }
     }

@@ -76,21 +76,34 @@ impl Glyphs {
         )
         .map_err(str::to_owned)?;
         let (width, height) = (ATLAS_COLS * CELL, ATLAS_ROWS * CELL);
+        // The first cell's outer corner is outside every glyph. Reserve it for solid UI fills.
+        let mut rgba = vec![0; width * height * 4];
+        rgba[..4].fill(255);
         Ok(Self {
             font,
             pixels: std::cell::RefCell::new(Texture {
                 width: width as u32,
                 height: height as u32,
                 srgb: true,
-                rgba: vec![0; width * height * 4],
+                rgba,
             }),
             cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             next: std::cell::Cell::new(0),
         })
     }
 
+    pub fn solid_uv(&self) -> [f32; 4] {
+        let pixels = self.pixels.borrow();
+        let u = 0.5 / pixels.width as f32;
+        let v = 0.5 / pixels.height as f32;
+        [u, v, u, v]
+    }
+
+    pub fn atlas_revision(&self) -> usize {
+        self.next.get()
+    }
+
     /// Rasterise a glyph into the atlas on first use, returning its slot.
-    /// Call before `text()` to ensure the atlas is complete for re-upload.
     pub fn slot(&self, c: char) -> Option<(usize, fontdue::Metrics)> {
         if let Some(&hit) = self.cache.borrow().get(&c) {
             return Some(hit);
@@ -209,6 +222,39 @@ mod glyph_tests {
 
     fn close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn sliced_image_preserves_borders_and_compresses_small_destinations() {
+        let raw = yaml_rust2::YamlLoader::load_from_str(
+            "m_Type: 1\nrecoveredBorder: {x: 5, y: 3, z: 5, w: 6}\nrecoveredPixelsPerUnit: 100",
+        )
+        .unwrap();
+        let slice = SpriteSlice::read(&raw[0]).unwrap();
+        let (x, u) = slice.axis(800., 50, 5., 5.);
+        assert_eq!(x, [0., 5., 795., 800.]);
+        assert_eq!(u, [0., 0.1, 0.9, 1.]);
+        assert_eq!(slice.axis(6., 30, 6., 3.).0, [0., 4., 4., 6.]);
+    }
+
+    #[test]
+    fn atlas_revision_changes_only_for_new_glyphs() {
+        let Some(font) = glyphs() else { return };
+        let before = font.atlas_revision();
+        text(&font, rect(), "ABA");
+        let after = font.atlas_revision();
+        assert_eq!(after, before + 2);
+        text(&font, rect(), "BA");
+        assert_eq!(font.atlas_revision(), after);
+        text(&font, rect(), "A\u{410}");
+        assert_eq!(font.atlas_revision(), after + 1);
+        let atlas = font.pixels.borrow();
+        assert_eq!(&atlas.rgba[..4], &[255; 4]);
+        let [u, v, _, _] = font.solid_uv();
+        assert_eq!(
+            [u * atlas.width as f32, v * atlas.height as f32],
+            [0.5, 0.5]
+        );
     }
 
     #[test]
@@ -605,7 +651,11 @@ MonoBehaviour:
             .filter(|e| matches!(e.graphic, Graphic::Button { .. }))
             .collect();
         assert_eq!(buttons.len(), names.len(), "{:?}", canvas.diagnostics);
-        for ((button, name), y) in buttons.iter().zip(names).zip([550., 578., 606., 634., 662.]) {
+        for ((button, name), y) in buttons
+            .iter()
+            .zip(names)
+            .zip([550., 578., 606., 634., 662.])
+        {
             let doc = source.documents.document(button.id).unwrap();
             let owner = source
                 .documents
@@ -632,24 +682,52 @@ MonoBehaviour:
         let nodes = &source.graph.nodes;
         let apply = nodes.iter().find(|n| n.name == "ButtonApply").unwrap();
         let accept = nodes.iter().find(|n| n.name == "ButtonAccept").unwrap();
-        let child = nodes.iter().find(|n| n.parent == Some(apply.transform_id)).unwrap();
-        let text = source.ui.components.iter_mut().find(|c| {
-            c.kind == ComponentKind::Text
-                && c.game_object.as_ref().is_some_and(|r| r.file_id == child.game_object_id)
-        }).unwrap();
-        // Supply just the absent TMP fields in memory, leaving the prefab layout intact.
-        let fields = text.raw.as_mut_hash().unwrap()
-            .get_mut(&Yaml::String("MonoBehaviour".into())).unwrap().as_mut_hash().unwrap();
-        fields.insert(Yaml::String("m_text".into()), Yaml::String("test".into()));
-        fields.insert(Yaml::String("m_fontSize".into()), Yaml::Integer(16));
-        let id = text.file_id;
-        source.graph.set_active(accept.game_object_id, false).unwrap();
+        let child = nodes
+            .iter()
+            .find(|n| n.parent == Some(apply.transform_id))
+            .unwrap();
+        // Exercise the recovered group's spacing and a TMP child without requiring a sidecar.
+        let mut id = None;
+        for c in &mut source.ui.components {
+            let Some(owner) = &c.game_object else {
+                continue;
+            };
+            let is_text = c.kind == ComponentKind::Text && owner.file_id == child.game_object_id;
+            let is_group = c.raw["MonoBehaviour"]["m_Script"]["fileID"].as_i64()
+                == Some(1297475563)
+                && nodes.iter().any(|n| {
+                    n.game_object_id == owner.file_id && Some(n.transform_id) == apply.parent
+                });
+            if !is_group && !is_text {
+                continue;
+            }
+            let fields = c
+                .raw
+                .as_mut_hash()
+                .unwrap()
+                .get_mut(&Yaml::String("MonoBehaviour".into()))
+                .unwrap()
+                .as_mut_hash()
+                .unwrap();
+            if is_group {
+                fields.insert(Yaml::String("m_Spacing".into()), Yaml::Real("10.0".into()));
+            } else {
+                fields.insert(Yaml::String("m_text".into()), Yaml::String("test".into()));
+                fields.insert(Yaml::String("m_fontSize".into()), Yaml::Integer(16));
+                id = Some(c.file_id);
+            }
+        }
+        let id = id.unwrap();
+        source
+            .graph
+            .set_active(accept.game_object_id, false)
+            .unwrap();
         let canvas = Canvas::collect(&source, &index);
         let label = canvas.elements.iter().find(|e| e.id == id).unwrap();
         let bounds = label.rect(1280., 720.);
-        assert_eq!((bounds.x, bounds.y), (10., 578.));
+        assert_eq!((bounds.x, bounds.y), (10., 548.));
         assert_eq!((bounds.width, bounds.height), (100., 28.));
-        assert_eq!(label.parent_chain[2].size_delta, [100., 112.]);
+        assert_eq!(label.parent_chain[2].size_delta, [100., 142.]);
     }
 
     #[test]
@@ -677,6 +755,88 @@ MonoBehaviour:
         let canvas = Canvas::collect(&disabled_canvas, &ksp_assets::guid::GuidIndex::default());
         assert_eq!(canvas.elements.len(), 1);
         assert!(!canvas.elements.iter().any(|element| element.id == 206));
+    }
+}
+
+pub struct SpriteSlice {
+    border: [f32; 4],
+    scale: f32,
+    fill: bool,
+}
+
+impl SpriteSlice {
+    fn read(raw: &yaml_rust2::Yaml) -> Option<Self> {
+        if raw["m_Type"].as_i64() != Some(1) {
+            return None;
+        }
+        let number = |v: &yaml_rust2::Yaml| {
+            v.as_f64()
+                .or_else(|| v.as_i64().map(|n| n as f64))
+                .map(|n| n as f32)
+        };
+        let [l, b, r, t] = ["x", "y", "z", "w"].map(|k| number(&raw["recoveredBorder"][k]));
+        let border = [l?, b?, r?, t?];
+        let ppu = number(&raw["recoveredPixelsPerUnit"])?
+            * number(&raw["m_PixelsPerUnitMultiplier"]).unwrap_or(1.);
+        let scale = 100. / ppu;
+        if !scale.is_finite() || scale <= 0. || border.iter().any(|v| !v.is_finite() || *v < 0.) {
+            return None;
+        }
+        Some(Self {
+            border,
+            scale,
+            fill: raw["m_FillCenter"].as_i64() != Some(0),
+        })
+    }
+
+    fn axis(&self, extent: f32, pixels: u32, a: f32, b: f32) -> ([f32; 4], [f32; 4]) {
+        let pixels = pixels as f32;
+        let scale = if a + b > 0. {
+            self.scale.min(extent / (a + b))
+        } else {
+            self.scale
+        };
+        (
+            [0., a * scale, extent - b * scale, extent],
+            [0., a / pixels, 1. - b / pixels, 1.],
+        )
+    }
+
+    pub fn append(
+        &self,
+        images: &mut Vec<OverlayImage>,
+        texture: SceneHandle,
+        rect: OverlayRect,
+        [width, height]: [u32; 2],
+    ) {
+        let [left, bottom, right, top] = self.border;
+        if rect.width <= 0.
+            || rect.height <= 0.
+            || left + right > width as f32
+            || top + bottom > height as f32
+        {
+            return;
+        }
+        let (x, u) = self.axis(rect.width, width, left, right);
+        let (y, v) = self.axis(rect.height, height, top, bottom);
+        for j in 0..3 {
+            for i in 0..3 {
+                if (!self.fill && i == 1 && j == 1) || x[i + 1] <= x[i] || y[j + 1] <= y[j] {
+                    continue;
+                }
+                images.push(OverlayImage {
+                    texture,
+                    rect: OverlayRect {
+                        x: rect.x + x[i],
+                        y: rect.y + y[j],
+                        width: x[i + 1] - x[i],
+                        height: y[j + 1] - y[j],
+                        ..rect
+                    },
+                    uv: [u[i], v[j], u[i + 1], v[j + 1]],
+                });
+            }
+        }
     }
 }
 
@@ -720,6 +880,8 @@ pub struct Canvas {
     pub fonts: Vec<Glyphs>,
     pub elements: Vec<Element>,
     pub textures: Vec<Texture>,
+    pub slices: HashMap<i64, SpriteSlice>,
+    pub middle_aligned: std::collections::HashSet<i64>,
     /// Non-fatal UI problems collected during canvas build (4.5: replaces
     /// `eprintln!` on the hot path — the caller surfaces them via LoadEvent).
     pub diagnostics: Vec<String>,
@@ -742,7 +904,8 @@ fn fitted_vertical_layouts(
         let data = &component.raw["MonoBehaviour"];
         let script = &data["m_Script"];
         if script["guid"].as_str() == Some("d3e719b59ab71ba3f6b398058c866280")
-            && let Some(id @ (VERTICAL_GROUP | CONTENT_FITTER | LAYOUT_ELEMENT)) = script["fileID"].as_i64()
+            && let Some(id @ (VERTICAL_GROUP | CONTENT_FITTER | LAYOUT_ELEMENT)) =
+                script["fileID"].as_i64()
             && let Some(owner) = &component.game_object
         {
             scripts.insert((owner.file_id, id), data);
@@ -766,23 +929,29 @@ fn fitted_vertical_layouts(
         let Some(node) = nodes.get(&go).filter(|n| n.active_in_hierarchy) else {
             continue;
         };
-        let Some(rt) = &node.rect_transform else { continue };
-        let Ok(mut parent) = RectTransformLayout::from_yaml(rt) else { continue };
+        let Some(rt) = &node.rect_transform else {
+            continue;
+        };
+        let Ok(mut parent) = RectTransformLayout::from_yaml(rt) else {
+            continue;
+        };
         if parent.anchor_min != parent.anchor_max || parent.size_delta[0] <= 0. {
             continue;
         }
         let number = |v: &yaml_rust2::Yaml| {
-            v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).filter(|n| n.is_finite())
+            v.as_f64()
+                .or_else(|| v.as_i64().map(|n| n as f64))
+                .filter(|n| n.is_finite())
         };
         let padding = &group["m_Padding"];
         let [left, right, top, bottom] = ["m_Left", "m_Right", "m_Top", "m_Bottom"]
             .map(|key| number(&padding[key]).unwrap_or(0.));
         let spacing = number(&group["m_Spacing"]).unwrap_or(0.);
         let width = parent.size_delta[0] - left - right;
-        let mut rows = Vec::new();
-        let mut cursor = top;
         // A missing layout input makes the entire fit indeterminate, not a zero-height row.
-        let mut fit = || -> Option<()> {
+        let fit = || {
+            let mut rows = Vec::new();
+            let mut cursor = top;
             for child in rt["m_Children"].as_vec()? {
                 let doc = assets.documents.resolve_local(child)?;
                 let raw = &doc.data["RectTransform"];
@@ -810,10 +979,12 @@ fn fitted_vertical_layouts(
                 rows.push((doc.file_id, row));
                 cursor += height;
             }
-            Some(())
+            Some((cursor + bottom, rows))
         };
-        if fit().is_some() && !rows.is_empty() {
-            parent.size_delta[1] = cursor + bottom;
+        if let Some((height, rows)) = fit()
+            && !rows.is_empty()
+        {
+            parent.size_delta[1] = height;
             layouts.insert(node.transform_id, parent);
             layouts.extend(rows);
         }
@@ -934,6 +1105,7 @@ impl Canvas {
             })
             .collect();
 
+        let fitted = fitted_vertical_layouts(assets, &nodes);
         let mut sorted = Vec::new();
         let mut textures = HashMap::new();
         let mut fonts = HashMap::new();
@@ -1033,7 +1205,12 @@ impl Canvas {
                     }
                 }
                 // Collect layout only from RectTransform; plain Transform is pass-through.
-                if *is_rect && let Ok(layout) = RectTransformLayout::from_yaml(rt) {
+                if *is_rect
+                    && let Some(layout) = fitted
+                        .get(&rt_id)
+                        .copied()
+                        .or_else(|| RectTransformLayout::from_yaml(rt).ok())
+                {
                     chain.push(layout);
                     order.push(rt["m_RootOrder"].as_i64().unwrap_or(0));
                 }
@@ -1137,6 +1314,12 @@ impl Canvas {
                         },
                         Err(_) => default_font,
                     };
+                    if raw["m_textAlignment"]
+                        .as_i64()
+                        .is_some_and(|flags| flags & 0x200 != 0)
+                    {
+                        result.middle_aligned.insert(component.file_id);
+                    }
                     Graphic::Text(text.to_owned(), size as f32, font)
                 }
                 ComponentKind::Button => {
@@ -1167,15 +1350,30 @@ impl Canvas {
                     } else {
                         &raw["m_Texture"]
                     };
-                    let Some(guid) = r["guid"].as_str() else {
+                    let sprite = raw["recoveredSprite"].as_str().filter(|s| {
+                        s.ends_with(".png")
+                            && Path::new(s).file_name().and_then(|n| n.to_str()) == Some(*s)
+                    });
+                    let Some(guid) = sprite.or_else(|| r["guid"].as_str()) else {
                         continue;
                     };
                     let id = (guid, r["fileID"].as_i64().unwrap_or(0));
                     let texture = if let Some(&texture) = textures.get(&id) {
                         texture
                     } else {
-                        let decoded = index
-                            .resolve(guid)
+                        let path = if let Some(name) = sprite {
+                            std::env::var_os("KSP_SETTINGS_DATA")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| {
+                                    std::env::temp_dir()
+                                        .join("opencode/ksp_settings_recovery/settings.json")
+                                })
+                                .parent()
+                                .map(|folder| folder.join(name))
+                        } else {
+                            index.resolve(guid).map(Path::to_owned)
+                        };
+                        let decoded = path
                             .and_then(|path| std::fs::read(path).ok())
                             .and_then(|bytes| decode_png(&bytes).ok());
                         let Some(decoded) = decoded else {
@@ -1190,6 +1388,9 @@ impl Canvas {
                         textures.insert(id, texture);
                         texture
                     };
+                    if let Some(slice) = SpriteSlice::read(raw) {
+                        result.slices.insert(component.file_id, slice);
+                    }
                     Graphic::Image(texture)
                 }
                 _ => {

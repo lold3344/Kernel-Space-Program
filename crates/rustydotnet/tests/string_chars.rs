@@ -13,7 +13,7 @@ fn test_vm() -> Vm {
 #[test]
 fn string_length_and_chars_use_utf16_code_units() {
     let mut vm = test_vm();
-    let text = vm.new_string("A🚀é");
+    let text = vm.new_string("A\u{10400}é");
     let length = try_invoke(
         &mut vm,
         "System.String",
@@ -22,7 +22,7 @@ fn string_length_and_chars_use_utf16_code_units() {
     );
     assert!(matches!(length, Ok(IcallOutcome::Return(Value::I4(4)))));
 
-    for (index, expected) in [0x41, 0xd83d, 0xde80, 0xe9].into_iter().enumerate() {
+    for (index, expected) in [0x41, 0xd801, 0xdc00, 0xe9].into_iter().enumerate() {
         let args = [text.clone(), Value::I4(index as i32)];
         let result = try_invoke(&mut vm, "System.String", "get_Chars", &args).unwrap();
         let IcallOutcome::Return(value) = result else {
@@ -35,7 +35,12 @@ fn string_length_and_chars_use_utf16_code_units() {
 #[test]
 fn string_chars_throws_managed_bounds_exception() {
     let mut vm = test_vm();
-    for (text, index) in [("", 0), ("🚀", -1), ("🚀", 2), ("a", i32::MAX)] {
+    for (text, index) in [
+        ("", 0),
+        ("\u{10400}", -1),
+        ("\u{10400}", 2),
+        ("a", i32::MAX),
+    ] {
         let args = [vm.new_string(text), Value::I4(index)];
         let result = try_invoke(&mut vm, "System.String", "get_Chars", &args);
         assert!(matches!(result, Err(Error::ManagedException(exc))

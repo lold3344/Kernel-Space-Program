@@ -4,17 +4,17 @@ mod credits;
 mod cutscene;
 #[allow(dead_code)]
 mod editor_scene;
-mod settings_scene;
-#[allow(dead_code)]
-mod tracking_station;
 mod ksp_install;
 mod loading;
 mod menu;
 mod prepare;
 mod runtime;
 mod scene_bind;
+mod settings_scene;
 mod space_center_scene;
 mod tmp;
+#[allow(dead_code)]
+mod tracking_station;
 mod unity_host;
 
 use std::{
@@ -48,7 +48,9 @@ const WINDOW_TITLE: &str = "Kernel Space Program";
 static GUID_INDEX: OnceLock<Arc<GuidIndex>> = OnceLock::new();
 
 fn recovery_path(key: &str, relative: &str) -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os(key) {return Some(path.into());}
+    if let Some(path) = std::env::var_os(key) {
+        return Some(path.into());
+    }
     let path = std::env::temp_dir().join("opencode").join(relative);
     path.is_file().then_some(path)
 }
@@ -254,6 +256,7 @@ struct LoadedScene {
     #[allow(dead_code)] // consumed by the render layer in the next step
     scripts: Option<ScriptScene>,
     menu_buttons: Vec<MenuButton>,
+    settings_cancel: Option<i64>,
 }
 
 struct MenuButton {
@@ -498,11 +501,18 @@ impl Phase {
     }
 
     fn from_file(name: &str) -> Result<Self, String> {
-        [Self::MainMenu, Self::Settings, Self::Credits, Self::SpaceCenter,
-         Self::Editor, Self::TrackingStation, Self::Flight]
-            .into_iter()
-            .find(|phase| phase.file() == name)
-            .ok_or_else(|| format!("Unsupported KSP_START_SCENE: {name}"))
+        [
+            Self::MainMenu,
+            Self::Settings,
+            Self::Credits,
+            Self::SpaceCenter,
+            Self::Editor,
+            Self::TrackingStation,
+            Self::Flight,
+        ]
+        .into_iter()
+        .find(|phase| phase.file() == name)
+        .ok_or_else(|| format!("Unsupported KSP_START_SCENE: {name}"))
     }
 
     fn label(self) -> &'static str {
@@ -737,7 +747,9 @@ impl LoadedScene {
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
             match phase {
                 Phase::Editor => return editor_scene::collect_editor_assets(&scene, index),
-                Phase::TrackingStation => return tracking_station::collect_tracking_station_assets(&scene, index),
+                Phase::TrackingStation => {
+                    return tracking_station::collect_tracking_station_assets(&scene, index);
+                }
                 _ => {}
             }
             SceneAssets::try_collect(&scene, index, |scene, graph| {
@@ -775,7 +787,8 @@ impl LoadedScene {
         }
         let mut draws = load_stage(proxy, &format!("{name} draw preparation"), || {
             if phase == Phase::SpaceCenter {
-                space_center_scene::prepare_space_center_scene(&assets).map(|prepared| prepared.draws)
+                space_center_scene::prepare_space_center_scene(&assets)
+                    .map(|prepared| prepared.draws)
             } else {
                 Ok(prepare::prepare(&assets.meshes))
             }
@@ -874,15 +887,38 @@ impl LoadedScene {
                 }
             }
         }
-        let visible_mesh = draws.iter().any(|draw| cameras.iter().any(|c| c.enabled && c.active_in_hierarchy && c.culling_mask & (1_u32 << draw.layer) != 0));
-        if !visible_mesh && !canvas.elements.iter().any(|e| match &e.graphic {
-            canvas::Graphic::Image(i) => canvas.textures.get(*i).is_some(),
-            canvas::Graphic::LoadingScreen => loading.is_some(),
-            canvas::Graphic::Text(text, _, i) => !text.trim().is_empty() && canvas.fonts.get(*i).is_some(),
-            canvas::Graphic::Button{label,..} => !label.trim().is_empty() && !canvas.fonts.is_empty(),
-        }) {
-            return Err(format!("{name}: no visible scene geometry or UI content ({} cameras, {} elements)", cameras.len(), canvas.elements.len()).into());
+        if phase == Phase::Editor {
+            editor_scene::check_editor_renderability(&cameras, &draws, &canvas)?;
         }
+        let visible_mesh = draws.iter().any(|draw| {
+            cameras.iter().any(|c| {
+                c.enabled && c.active_in_hierarchy && c.culling_mask & (1_u32 << draw.layer) != 0
+            })
+        });
+        if !visible_mesh
+            && !canvas.elements.iter().any(|e| match &e.graphic {
+                canvas::Graphic::Image(i) => canvas.textures.get(*i).is_some(),
+                canvas::Graphic::LoadingScreen => loading.is_some(),
+                canvas::Graphic::Text(text, _, i) => {
+                    !text.trim().is_empty() && canvas.fonts.get(*i).is_some()
+                }
+                canvas::Graphic::Button { label, .. } => {
+                    !label.trim().is_empty() && !canvas.fonts.is_empty()
+                }
+            })
+        {
+            return Err(format!(
+                "{name}: no visible scene geometry or UI content ({} cameras, {} elements)",
+                cameras.len(),
+                canvas.elements.len()
+            )
+            .into());
+        }
+        let settings_cancel = if phase == Phase::Settings {
+            settings_scene::cancel_button(&scene, index)
+        } else {
+            None
+        };
         let menu_buttons = MenuButton::collect(&scene, &graph);
         let animation = if scene.documents().iter().any(|doc| {
             doc.class_id == 114
@@ -912,6 +948,7 @@ impl LoadedScene {
             canvas,
             scripts,
             menu_buttons,
+            settings_cancel,
         })
     }
 }
@@ -1087,7 +1124,6 @@ impl App {
 }
 
 fn build_ui(
-    renderer: &mut WindowDevice,
     scene: &LoadedScene,
     size: [f32; 2],
     textures: &UiTextures,
@@ -1109,11 +1145,15 @@ fn build_ui(
         match &element.graphic {
             Graphic::Image(i) => {
                 if let Some(&texture) = textures.canvas.get(*i) {
-                    images.push(OverlayImage {
-                        texture,
-                        rect: bounds,
-                        uv: [0., 0., 1., 1.],
-                    });
+                    if let Some(slice) = scene.canvas.slices.get(&element.id) {
+                        slice.append(images, texture, bounds, textures.canvas_dimensions[*i]);
+                    } else {
+                        images.push(OverlayImage {
+                            texture,
+                            rect: bounds,
+                            uv: [0., 0., 1., 1.],
+                        });
+                    }
                 }
             }
             Graphic::LoadingScreen => {
@@ -1145,23 +1185,18 @@ fn build_ui(
                 if let (Some(font), Some(&texture)) =
                     (scene.canvas.fonts.get(*i), textures.fonts.get(*i))
                 {
-                    // Rasterise glyphs BEFORE measuring so the atlas is complete.
-                    for c in text.chars() {
-                        font.slot(c);
-                    }
-                    // Re-upload the atlas now that new glyphs are in it.
-                    let pixels = font.pixels.borrow();
-                    if let Err(e) =
-                        renderer.update_texture(texture, pixels.width, pixels.height, &pixels.rgba)
-                    {
-                        eprintln!("font atlas upload failed: {e}");
-                    }
-                    drop(pixels);
+                    let height = bounds.height.min(*size);
+                    let y = if scene.canvas.middle_aligned.contains(&element.id) {
+                        bounds.y + (bounds.height - height) * 0.5
+                    } else {
+                        bounds.y
+                    };
                     font.text(
                         images,
                         texture,
                         OverlayRect {
-                            height: bounds.height.min(*size),
+                            y,
+                            height,
                             ..bounds
                         },
                         text,
@@ -1174,21 +1209,9 @@ fn build_ui(
                     && bounds.height > 0.0
                     && !label.is_empty()
                     && let Some(font) = scene.canvas.fonts.first()
+                    && let Some(&texture) = textures.fonts.first()
                 {
-                    for c in label.chars() {
-                        font.slot(c);
-                    }
-                    if let Some(&texture) = textures.fonts.first() {
-                        let pixels = font.pixels.borrow();
-                        let _ = renderer.update_texture(
-                            texture,
-                            pixels.width,
-                            pixels.height,
-                            &pixels.rgba,
-                        );
-                        drop(pixels);
-                        font.text(images, texture, bounds, label);
-                    }
+                    font.text(images, texture, bounds, label);
                 }
             }
         }
@@ -1235,9 +1258,27 @@ struct UiTextures {
     canvas: Vec<SceneHandle>,
     canvas_dimensions: Vec<[u32; 2]>,
     fonts: Vec<SceneHandle>,
+    atlas_revisions: Vec<usize>,
 }
 
 impl UiTextures {
+    fn sync_fonts(
+        &mut self,
+        renderer: &mut WindowDevice,
+        fonts: &[canvas::Glyphs],
+    ) -> Result<(), ksp_render::window::WindowError> {
+        for ((font, &handle), revision) in
+            fonts.iter().zip(&self.fonts).zip(&mut self.atlas_revisions)
+        {
+            if *revision != font.atlas_revision() {
+                let pixels = font.pixels.borrow();
+                renderer.update_texture(handle, pixels.width, pixels.height, &pixels.rgba)?;
+                *revision = font.atlas_revision();
+            }
+        }
+        Ok(())
+    }
+
     fn upload(
         renderer: &mut WindowDevice,
         scene: &LoadedScene,
@@ -1246,11 +1287,19 @@ impl UiTextures {
         let mut upload = |texture: &ksp_assets::texture::Texture| {
             canvas::upload(renderer, texture).inspect(|handle| staged.push(*handle))
         };
-        if let Some(font) = scene.canvas.fonts.first() {
-            for c in ' '..='~' {font.slot(c);}
-        }
         Ok(Self {
-            fonts: scene.canvas.fonts.iter().map(|font| upload(&font.pixels.borrow())).collect::<Result<_, _>>()?,
+            atlas_revisions: scene
+                .canvas
+                .fonts
+                .iter()
+                .map(canvas::Glyphs::atlas_revision)
+                .collect(),
+            fonts: scene
+                .canvas
+                .fonts
+                .iter()
+                .map(|font| upload(&font.pixels.borrow()))
+                .collect::<Result<_, _>>()?,
             canvas_dimensions: scene
                 .canvas
                 .textures
@@ -1293,8 +1342,12 @@ impl App {
     }
 
     fn request_scene(&mut self, phase: Phase) {
-        if self.navigation_pending || !self.scene_presented || self.phase == phase { return; }
-        let Some(proxy) = self.proxy.clone() else { return; };
+        if self.navigation_pending || !self.scene_presented || self.phase == phase {
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else {
+            return;
+        };
         self.pressed = None;
         self.menu_pressed = None;
         self.navigation_pending = true;
@@ -1303,7 +1356,8 @@ impl App {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let index = GUID_INDEX.get().ok_or("GUID index is not ready")?;
                 LoadedScene::load(phase, index, &proxy).map_err(|e| e.to_string())
-            })).unwrap_or_else(|_| Err("scene loader panicked".to_owned()));
+            }))
+            .unwrap_or_else(|_| Err("scene loader panicked".to_owned()));
             let event = match result {
                 Ok(scene) => LoadEvent::Ready(phase, Box::new(scene)),
                 Err(error) => LoadEvent::NavigationFailed(phase, error),
@@ -1312,10 +1366,34 @@ impl App {
         });
     }
 
-    fn navigation_failed(&mut self, phase:Phase, error:String) {
-        eprintln!("{} unavailable: {error}",phase.label());
+    fn navigation_failed(&mut self, phase: Phase, error: String) {
+        eprintln!("{} unavailable: {error}", phase.label());
         self.navigation_pending = false;
-        self.status_message = Some(format!("{} unavailable. Press Esc to dismiss.",phase.label()));
+        self.status_message = Some(format!(
+            "{} unavailable. Press Esc to dismiss.",
+            phase.label()
+        ));
+    }
+
+    fn upload_failed(&mut self, event_loop: &ActiveEventLoop, phase: Phase, message: String) {
+        self.upload = None;
+        self.next_objects.clear();
+        self.scene_handle_cache.clear();
+        if let Some(renderer) = &mut self.renderer
+            && let Err(error) = renderer.unload_scenes(&self.staged_handles)
+        {
+            self.fail(
+                event_loop,
+                format!("{message}; failed to release staged resources: {error}"),
+            );
+            return;
+        }
+        self.staged_handles.clear();
+        if self.scene.is_some() && self.phase != Phase::Loading {
+            self.navigation_failed(phase, message);
+        } else {
+            self.fail(event_loop, message);
+        }
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
@@ -1359,23 +1437,8 @@ impl ApplicationHandler<LoadEvent> for App {
                     && let Some(loading) = &mut scene.loading
                 {
                     loading.update_progress(title, fraction);
-                    if let Some(renderer) = &mut self.renderer {
-                        let extent = renderer.extent();
-                        let mut images = std::mem::take(&mut self.images);
-                        let mut hits = std::mem::take(&mut self.hits);
-                        build_ui(
-                            renderer,
-                            scene,
-                            [extent.width as f32, extent.height as f32],
-                            &self.ui_textures,
-                            &mut images,
-                            &mut hits,
-                        );
-                        self.images = images;
-                        self.hits = hits;
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
-                        }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
                     }
                 }
             }
@@ -1383,7 +1446,7 @@ impl ApplicationHandler<LoadEvent> for App {
             LoadEvent::GuidIndex(index) => {
                 let _ = GUID_INDEX.set(index);
             }
-            LoadEvent::NavigationFailed(phase, error) => self.navigation_failed(phase,error),
+            LoadEvent::NavigationFailed(phase, error) => self.navigation_failed(phase, error),
             LoadEvent::Failed(error) => {
                 self.fail(event_loop, format!("Loading failed: {error}"));
             }
@@ -1393,7 +1456,8 @@ impl ApplicationHandler<LoadEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some((phase, scene, _)) = self.upload.take() {
             self.pending.push_front((phase, scene));
-        } else if let Some(mut scene) = self.scene.take() {
+        }
+        if let Some(mut scene) = self.scene.take() {
             if let Some(animation) = &mut scene.animation {
                 animation.last = None;
             }
@@ -1401,6 +1465,16 @@ impl ApplicationHandler<LoadEvent> for App {
             self.pending.push_front((phase, scene));
         }
         self.objects.clear();
+        self.next_objects.clear();
+        self.scene_handle_cache.clear();
+        self.active_handles.clear();
+        self.staged_handles.clear();
+        self.ui_textures = UiTextures::default();
+        self.hits.clear();
+        self.images.clear();
+        self.pressed = None;
+        self.menu_pressed = None;
+        self.scene_presented = false;
         self.renderer = None;
         self.window = None;
     }
@@ -1433,7 +1507,9 @@ impl ApplicationHandler<LoadEvent> for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if self.navigation_pending || !self.scene_presented {return;}
+                if self.navigation_pending || !self.scene_presented {
+                    return;
+                }
                 let hit = self.hit();
                 if state.is_pressed() {
                     self.status_message = None;
@@ -1495,10 +1571,22 @@ impl ApplicationHandler<LoadEvent> for App {
                     && let Some(element) = scene.canvas.elements.get(index)
                     && let canvas::Graphic::Button { target, method, .. } = &element.graphic
                 {
-                    eprintln!(
-                        "Canvas Button {} clicked: unsupported callback (target={target:?}, method={method:?})",
-                        element.id
-                    );
+                    if scene.settings_cancel == Some(element.id) {
+                        self.return_to_menu();
+                    } else {
+                        self.status_message = Some(
+                            if self.phase == Phase::Settings {
+                                "Settings editing is unavailable. No changes were made."
+                            } else {
+                                "This control is unavailable in this client build."
+                            }
+                            .into(),
+                        );
+                        eprintln!(
+                            "Canvas Button {} clicked: unsupported callback (target={target:?}, method={method:?})",
+                            element.id
+                        );
+                    }
                 }
             }
             WindowEvent::Resized(_) => {
@@ -1510,7 +1598,10 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(scene) = &mut self.scene && let Some(path) = &mut scene.cutscene && path.advance(&mut scene.cameras, Instant::now()) {
+                if let Some(scene) = &mut self.scene
+                    && let Some(path) = &mut scene.cutscene
+                    && path.advance(&mut scene.cameras, Instant::now())
+                {
                     self.return_to_menu();
                 }
                 if let (Some(renderer), Some(scene), Some(window)) =
@@ -1677,29 +1768,64 @@ impl ApplicationHandler<LoadEvent> for App {
                         };
                     }
                     build_ui(
-                        renderer,
                         scene,
                         [size.width as f32, size.height as f32],
                         &self.ui_textures,
                         &mut self.images,
                         &mut self.hits,
                     );
-                    let banner = self.status_message.as_deref().and_then(|message| {
-                        let font = scene.canvas.fonts.first()?;
-                        let texture = *self.ui_textures.fonts.first()?;
+                    if let Some(message) = self.status_message.as_deref()
+                        && let Some(font) = scene.canvas.fonts.first()
+                        && let Some(&texture) = self.ui_textures.fonts.first()
+                    {
                         let width = (size.width as f32).min(720.);
-                        let rect = OverlayRect { x:(size.width as f32-width)*0.5, y:12., width, height:36., color:[0.02,0.02,0.03,0.9] };
-                        font.text(&mut self.images,texture,OverlayRect{y:18.,height:24.,color:[1.;4],..rect},message);
-                        Some(rect)
-                    });
+                        let rect = OverlayRect {
+                            x: (size.width as f32 - width) * 0.5,
+                            y: 12.,
+                            width,
+                            height: 36.,
+                            color: [0.02, 0.02, 0.03, 0.9],
+                        };
+                        self.images.push(OverlayImage {
+                            texture,
+                            rect,
+                            uv: font.solid_uv(),
+                        });
+                        font.text(
+                            &mut self.images,
+                            texture,
+                            OverlayRect {
+                                y: 18.,
+                                height: 24.,
+                                color: [1.; 4],
+                                ..rect
+                            },
+                            message,
+                        );
+                    }
+                    if let Err(error) = self.ui_textures.sync_fonts(renderer, &scene.canvas.fonts) {
+                        self.fail(event_loop, format!("Font atlas upload failed: {error}"));
+                        return;
+                    }
                     match renderer.present_cameras_with_ui(
                         [0.0, 0.0, 0.0, 1.0],
                         &cameras[..count],
-                        banner.as_slice(),
+                        &[],
                         &self.images,
                     ) {
                         Ok(FrameStatus::Presented) if !self.scene_presented => {
+                            if let Err(error) = renderer.unload_scenes(&self.active_handles) {
+                                self.fail(
+                                    event_loop,
+                                    format!("GPU scene retirement failed: {error}"),
+                                );
+                                return;
+                            }
+                            self.active_handles = std::mem::take(&mut self.staged_handles);
                             self.scene_presented = true;
+                            if self.pending.is_empty() {
+                                self.navigation_pending = false;
+                            }
                             if self.phase == Phase::Loading
                                 && let Some(continue_loading) = self.loading_continue.take()
                             {
@@ -1726,6 +1852,7 @@ impl ApplicationHandler<LoadEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.renderer.is_some()
+            && (self.scene.is_none() || self.scene_presented)
             && self.upload.is_none()
             && let Some((phase, scene)) = self.pending.pop_front()
         {
@@ -1733,7 +1860,10 @@ impl ApplicationHandler<LoadEvent> for App {
             self.scene_handle_cache.clear();
             self.upload = Some((phase, scene, 0));
         }
-        if let (Some(renderer), Some((_, scene, index))) = (&mut self.renderer, &mut self.upload) {
+        if let (Some(renderer), Some((phase, scene, index))) =
+            (&mut self.renderer, &mut self.upload)
+        {
+            let phase = *phase;
             if let Some(draw) = scene.draws.get(*index) {
                 // 3.7: dedup GPU buffers — identical (mesh, submesh, texture)
                 // draws share one handle instead of re-uploading vertices/texture.
@@ -1741,7 +1871,14 @@ impl ApplicationHandler<LoadEvent> for App {
                 let handle = match self.scene_handle_cache.get(&key) {
                     Some(&existing) => existing,
                     None => {
-                        let texture = &scene.meshes.textures[draw.texture_index];
+                        let Some(texture) = scene.meshes.textures.get(draw.texture_index) else {
+                            self.upload_failed(
+                                event_loop,
+                                phase,
+                                "Draw references a missing texture".into(),
+                            );
+                            return;
+                        };
                         match renderer.load_scene(
                             &draw.vertices,
                             &draw.indices,
@@ -1750,11 +1887,16 @@ impl ApplicationHandler<LoadEvent> for App {
                             &texture.rgba,
                         ) {
                             Ok(handle) => {
+                                self.staged_handles.push(handle);
                                 self.scene_handle_cache.insert(key, handle);
                                 handle
                             }
                             Err(error) => {
-                                self.fail(event_loop, format!("GPU upload failed: {error}"));
+                                self.upload_failed(
+                                    event_loop,
+                                    phase,
+                                    format!("GPU upload failed: {error}"),
+                                );
                                 return;
                             }
                         }
@@ -1784,7 +1926,7 @@ impl ApplicationHandler<LoadEvent> for App {
                         self.ui_textures = textures;
                     }
                     Err(error) => {
-                        self.fail(event_loop, format!("UI upload failed: {error}"));
+                        self.upload_failed(event_loop, phase, format!("UI upload failed: {error}"));
                         return;
                     }
                 }
@@ -1810,7 +1952,7 @@ impl ApplicationHandler<LoadEvent> for App {
                     .collect();
                 self.order = Vec::with_capacity(self.objects.len());
                 self.phase = phase;
-                self.navigation_pending = false;
+                self.menu_pressed = None;
                 self.status_message = None;
                 if let Some(loading) = &mut scene.loading {
                     loading.update_progress(self.loading_title.clone(), self.loading_fraction);
@@ -1880,6 +2022,48 @@ mod tests {
             eprintln!(
                 "{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_cancel_hit_matches_expanded_controller_at_multiple_resolutions() {
+        use super::{App, canvas, settings_scene};
+        use ksp_assets::{SceneAssets, guid::GuidIndex};
+        let Some(root) = ksp_assets::install_root() else {
+            return;
+        };
+        if !settings_scene::settings_data_path().is_file() {
+            return;
+        }
+        let assets = root.join("Assets");
+        let index = GuidIndex::scan(&assets).unwrap();
+        let yaml =
+            std::fs::read_to_string(assets.join("_Scenes").join(Phase::Settings.file())).unwrap();
+        let source = Scene::from_documents(unity::parse(&yaml).unwrap()).unwrap();
+        let scene = settings_scene::expand_settings_scene(&source, &index).unwrap();
+        let assets = SceneAssets::try_collect(&scene, &index, |scene, graph| {
+            let screen = scene
+                .documents()
+                .iter()
+                .find(|doc| doc.data["GameObject"]["m_Name"].as_str() == Some("Screen"))
+                .unwrap();
+            graph.set_active(screen.file_id, true)
+        })
+        .unwrap();
+        let cancel = settings_scene::cancel_button(&assets.documents, &index).unwrap();
+        let canvas = canvas::Canvas::collect(&assets, &index);
+        for (w, h) in [(800., 600.), (1920., 1080.)] {
+            let mut app = App::default();
+            for (i, element) in canvas.elements.iter().enumerate() {
+                if matches!(element.graphic, canvas::Graphic::Button { .. }) {
+                    app.hits.push((element.rect(w, h), i));
+                }
+            }
+            assert_eq!(app.hits.len(), 5);
+            app.pointer = Some([55., h - 82.]);
+            assert_eq!(canvas.elements[app.hit().unwrap()].id, cancel);
+            app.pointer = Some([55., h - 64.]);
+            assert_eq!(app.hit(), None);
         }
     }
 

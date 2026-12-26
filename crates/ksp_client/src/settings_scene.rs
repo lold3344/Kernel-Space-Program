@@ -1,17 +1,19 @@
 //! Resolve the standalone Settings scene's serialized canvas spawner.
 
 use std::{
+    collections::HashMap,
     error::Error,
-    fmt,
+    fmt::{self, Write},
     path::{Path, PathBuf},
 };
 
 use ksp_assets::{
     guid::GuidIndex,
     prefab,
+    ui::{ComponentKind, UiComponents},
     unity::{self, Document, Scene},
 };
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 #[derive(Debug)]
 pub enum SettingsSceneError {
@@ -204,64 +206,216 @@ fn validate_setup(reference: &Yaml, index: &GuidIndex) -> Result<(), SettingsSce
     Ok(())
 }
 
-/// Expand before `SceneAssets::try_collect`. Missing setup data leaves only the
-/// serialized hierarchy. Optional KSP_SETTINGS_DATA is a read-only YAML/JSON
-/// mapping with the source controller's `fileID` and external `setupPrefab` PPtr.
+pub(crate) fn settings_data_path() -> PathBuf {
+    std::env::var_os("KSP_SETTINGS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join("opencode/ksp_settings_recovery/settings.json")
+        })
+}
+
+fn read_overlay(path: &Path, guid: &str) -> Result<Yaml, SettingsSceneError> {
+    let mut data = YamlLoader::load_from_str(&read_asset(path)?)
+        .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
+    if data.len() != 1
+        || data[0]["schemaVersion"].as_i64() != Some(1)
+        || !data[0]["screenGuid"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(guid))
+    {
+        return Err(SettingsSceneError::Parse(format!(
+            "{}: expected schemaVersion 1 and screenGuid {guid}",
+            path.display()
+        )));
+    }
+    Ok(data.remove(0))
+}
+
+fn sprite_names(report: &Yaml) -> Result<HashMap<&str, &str>, SettingsSceneError> {
+    let mut names = HashMap::new();
+    let sprites = report["sprites"]
+        .as_vec()
+        .ok_or_else(|| SettingsSceneError::Parse("missing recovery.json sprites".into()))?;
+    for sprite in sprites {
+        for usage in sprite["uses"].as_vec().into_iter().flatten() {
+            if usage["field"].as_str() != Some("m_Sprite") {
+                continue;
+            }
+            let id = usage["component"]
+                .as_str()
+                .ok_or_else(|| SettingsSceneError::Parse("missing sprite component".into()))?;
+            let name = sprite["png"]
+                .as_str()
+                .filter(|name| name.ends_with(".png") && !name.contains(['/', '\\', ':', '\0']))
+                .ok_or_else(|| {
+                    SettingsSceneError::Parse(format!("invalid sprite PNG basename for {id}"))
+                })?;
+            if names.insert(id, name).is_some() {
+                return Err(SettingsSceneError::Parse(format!(
+                    "duplicate sprite for {id}"
+                )));
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn apply_overlay(prefab: &Scene, data: &Yaml, report: &Yaml) -> Result<String, SettingsSceneError> {
+    let components = data["components"]
+        .as_hash()
+        .ok_or_else(|| SettingsSceneError::Parse("missing Settings components".into()))?;
+    let sprites = sprite_names(report)?;
+    let ui = UiComponents::from_scene(prefab);
+    let mut docs = prefab.documents().to_vec();
+    for (key, fields) in components {
+        let id = key
+            .as_str()
+            .ok_or_else(|| SettingsSceneError::Parse("invalid component key".into()))?;
+        let file_id = id
+            .parse::<i64>()
+            .map_err(|_| SettingsSceneError::Parse(format!("invalid component ID {id}")))?;
+        let mono = docs
+            .iter_mut()
+            .find(|doc| doc.file_id == file_id && doc.class_id == 114)
+            .and_then(|doc| doc.data.as_mut_hash())
+            .and_then(|map| map.get_mut(&Yaml::String("MonoBehaviour".into())))
+            .and_then(Yaml::as_mut_hash)
+            .ok_or_else(|| SettingsSceneError::Parse(format!("missing MonoBehaviour {id}")))?;
+        for (field, value) in fields
+            .as_hash()
+            .ok_or_else(|| SettingsSceneError::Parse(format!("invalid fields for {id}")))?
+        {
+            let name = field
+                .as_str()
+                .ok_or_else(|| SettingsSceneError::Parse(format!("invalid field for {id}")))?;
+            if matches!(
+                name,
+                "fileID"
+                    | "guid"
+                    | "m_ObjectHideFlags"
+                    | "m_CorrespondingSourceObject"
+                    | "m_PrefabInstance"
+                    | "m_PrefabAsset"
+                    | "m_GameObject"
+                    | "m_Enabled"
+                    | "m_EditorHideFlags"
+                    | "m_Script"
+                    | "m_Name"
+                    | "m_EditorClassIdentifier"
+                    | "recoveredSprite"
+                    | "recoveredBorder"
+                    | "recoveredPixelsPerUnit"
+            ) {
+                return Err(SettingsSceneError::Parse(format!(
+                    "protected Settings field {id}.{name}"
+                )));
+            }
+            let value = if name == "m_text" {
+                let label = &report["labels"][id];
+                if label["token"] != *value || label["value"].as_str().is_none() {
+                    return Err(SettingsSceneError::Parse(format!(
+                        "missing or mismatched label for {id}"
+                    )));
+                }
+                &label["value"]
+            } else {
+                value
+            };
+            mono.insert(field.clone(), value.clone());
+        }
+        if let Some(name) = sprites.get(id)
+            && ui
+                .components
+                .iter()
+                .any(|c| c.file_id == file_id && c.kind == ComponentKind::Image)
+        {
+            mono.insert(
+                Yaml::String("recoveredSprite".into()),
+                Yaml::String((*name).into()),
+            );
+            if let Some(sprite) = report["sprites"]
+                .as_vec()
+                .into_iter()
+                .flatten()
+                .find(|sprite| sprite["png"].as_str() == Some(*name))
+            {
+                mono.insert(
+                    Yaml::String("recoveredBorder".into()),
+                    sprite["border"].clone(),
+                );
+                mono.insert(
+                    Yaml::String("recoveredPixelsPerUnit".into()),
+                    sprite["pixelsPerUnit"].clone(),
+                );
+            }
+        }
+    }
+    // The shared expander takes serialized prefab text. Retain Unity headers so
+    // it remaps all recovered local PPtrs together with the original hierarchy.
+    let mut output = String::new();
+    for doc in docs {
+        let mut body = String::new();
+        YamlEmitter::new(&mut body)
+            .dump(&doc.data)
+            .map_err(|error| SettingsSceneError::Parse(error.to_string()))?;
+        let suffix = if doc.stripped { " stripped" } else { "" };
+        writeln!(
+            output,
+            "--- !u!{} &{}{suffix}\n{}",
+            doc.class_id,
+            doc.file_id,
+            body.strip_prefix("---\n").unwrap_or(&body)
+        )
+        .unwrap();
+    }
+    Ok(output)
+}
+
+/// Resolve after expansion so the ID matches the Button in the live canvas.
+pub fn cancel_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    let controller = scene.documents().iter().find(|doc| {
+        script_is(doc, index, "SettingsScreen")
+            && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
+    })?;
+    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonCancel"])?;
+    let raw = &button.data["MonoBehaviour"];
+    (button.class_id == 114
+        && raw["m_Enabled"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_bool() != Some(false))
+    .then_some(button.file_id)
+}
+
+/// Expand the serialized Settings canvas before `SceneAssets::try_collect`.
+/// Only the in-memory prefab is overlaid, before Unity local IDs are remapped.
 pub fn expand_settings_scene(
     source: &Scene,
     index: &GuidIndex,
 ) -> Result<Scene, SettingsSceneError> {
-    expand_with_recovery(source, index, || {
-        std::env::var_os("KSP_SETTINGS_DATA")
-            .map(|path| read_asset(Path::new(&path)))
-            .transpose()
-    })
-}
-
-fn recover_setup(
-    controller: &Document,
-    index: &GuidIndex,
-    recovery: impl FnOnce() -> Result<Option<String>, SettingsSceneError>,
-) -> Result<Option<Yaml>, SettingsSceneError> {
-    let setup = &controller.data["MonoBehaviour"]["setupPrefab"];
-    if !setup.is_badvalue() && !setup.is_null() && setup["fileID"].as_i64() != Some(0) {
-        validate_setup(setup, index)?;
-        return Ok(None);
-    }
-    let Some(text) = recovery()? else {
-        eprintln!(
-            "SettingsScreen document {} has no setupPrefab reference; using the serialized hierarchy only (KSP_SETTINGS_DATA unset)",
-            controller.file_id
-        );
-        return Ok(None);
-    };
-    let data = YamlLoader::load_from_str(&text)
-        .map_err(|error| SettingsSceneError::Parse(format!("KSP_SETTINGS_DATA: {error}")))?;
-    let [entry] = data.as_slice() else {
-        return Err(setup_error(
-            "expected one KSP_SETTINGS_DATA document".into(),
-        ));
-    };
-    if entry["fileID"].as_i64() != Some(controller.file_id) {
-        return Err(setup_error(format!(
-            "KSP_SETTINGS_DATA does not match controller {}",
-            controller.file_id
-        )));
-    }
-    validate_setup(&entry["setupPrefab"], index)?;
-    Ok(Some(entry["setupPrefab"].clone()))
-}
-
-pub(crate) fn expand_with_recovery(
-    source: &Scene,
-    index: &GuidIndex,
-    recovery: impl FnOnce() -> Result<Option<String>, SettingsSceneError>,
-) -> Result<Scene, SettingsSceneError> {
     let spawn = screen_spawn(source, index)?;
-    let text = read_asset(spawn.path)?;
+    let mut text = read_asset(spawn.path)?;
     let prefab = parse_scene(&text)?;
     let controller = spawn.controller(&prefab, index)?;
-    let recovered = recover_setup(controller, index, recovery)?;
+    let path = settings_data_path();
+    if path.is_file() || std::env::var_os("KSP_SETTINGS_DATA").is_some() {
+        let data = read_overlay(&path, spawn.guid)?;
+        let report = read_overlay(&path.with_file_name("recovery.json"), spawn.guid)?;
+        text = apply_overlay(&prefab, &data, &report)?;
+        let merged = parse_scene(&text)?;
+        let controller = spawn.controller(&merged, index)?;
+        validate_setup(&controller.data["MonoBehaviour"]["setupPrefab"], index)?;
+    } else {
+        let setup = &controller.data["MonoBehaviour"]["setupPrefab"];
+        if setup.is_badvalue() || setup.is_null() || setup["fileID"].as_i64() == Some(0) {
+            eprintln!(
+                "SettingsScreen document {} has no setupPrefab; using serialized hierarchy only (missing {})",
+                controller.file_id,
+                path.display()
+            );
+        } else {
+            validate_setup(setup, index)?;
+        }
+    }
 
     // The shared standalone fallback parents to the spawner transform because
     // kspsettings does not serialize UIMasterController.mainCanvas.
@@ -271,39 +425,80 @@ pub(crate) fn expand_with_recovery(
             && source.document(doc.file_id).is_none()
             && doc.data["PrefabInstance"]["m_SourcePrefab"]["guid"].as_str() == Some(spawn.guid)
     }) {
-        return Err(missing_prefab("SettingsSpawner did not spawn an active canvas".into()));
+        return Err(missing_prefab(
+            "SettingsSpawner did not spawn an active canvas".into(),
+        ));
     }
-    let mut screen = Some(text);
-    let expanded = prefab::expand(&scene, |guid| {
-        if guid.eq_ignore_ascii_case(spawn.guid)
-            && let Some(text) = screen.take()
-        {
-            return Ok(text);
+    prefab::expand(&scene, |guid| {
+        if guid.eq_ignore_ascii_case(spawn.guid) {
+            return Ok(text.clone());
         }
         let path = index
             .resolve(guid)
             .ok_or_else(|| format!("unresolved source GUID {guid}"))?;
         read_asset(path).map_err(|error| error.to_string())
     })
-    .map_err(SettingsSceneError::Parse)?;
-    let Some(reference) = recovered else {
-        return Ok(expanded);
-    };
-    let mut docs = expanded.documents().to_vec();
-    let mut controllers = docs.iter_mut().filter(|doc| {
-        source.document(doc.file_id).is_none() && script_is(doc, index, "SettingsScreen")
-    });
-    let Some(controller) = controllers.next().filter(|_| controllers.next().is_none()) else {
-        return Err(setup_error(
-            "expected one expanded SettingsScreen controller".into(),
-        ));
-    };
-    controller
-        .data
-        .as_mut_hash()
-        .and_then(|map| map.get_mut(&Yaml::String("MonoBehaviour".into())))
-        .and_then(Yaml::as_mut_hash)
-        .ok_or_else(|| setup_error("invalid SettingsScreen mapping".into()))?
-        .insert(Yaml::String("setupPrefab".into()), reference);
-    Scene::from_documents(docs).map_err(SettingsSceneError::Parse)
+    .map_err(SettingsSceneError::Parse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn yaml(text: &str) -> Yaml {
+        YamlLoader::load_from_str(text).unwrap().remove(0)
+    }
+
+    #[test]
+    fn recovery_cannot_change_ownership_or_override_script_identity() {
+        let source =
+            parse_scene("--- !u!114 &42\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n").unwrap();
+        let report = yaml("sprites: []");
+        for key in [
+            "fileID",
+            "m_GameObject",
+            "m_Script",
+            "m_PrefabInstance",
+            "recoveredSprite",
+        ] {
+            let overlay = yaml(&format!("components:\n  '42':\n    {key}: 7"));
+            let error = apply_overlay(&source, &overlay, &report).unwrap_err();
+            assert!(error.to_string().contains("protected Settings field"));
+        }
+    }
+
+    #[test]
+    fn localization_requires_the_original_token() {
+        let source = parse_scene("--- !u!114 &42\nMonoBehaviour: {}\n").unwrap();
+        let data = yaml("components: {'42': {m_text: first}}");
+        let report = yaml("sprites: []\nlabels: {'42': {token: other, value: wrong}}");
+        assert!(
+            apply_overlay(&source, &data, &report)
+                .unwrap_err()
+                .to_string()
+                .contains("mismatched label")
+        );
+    }
+
+    #[test]
+    fn only_direct_sprite_uses_with_png_basenames_are_allowed() {
+        let report = yaml(
+            "sprites: [{png: normal.png, uses: [{component: '1', field: m_Sprite}, {component: '2', field: m_SpriteState.m_PressedSprite}]}]",
+        );
+        assert_eq!(
+            sprite_names(&report).unwrap(),
+            HashMap::from([("1", "normal.png")])
+        );
+        for name in [
+            "../image.png",
+            r"..\image.png",
+            "image.png.exe",
+            "C:image.png",
+        ] {
+            let report = yaml(&format!(
+                "sprites: [{{png: '{name}', uses: [{{component: '1', field: m_Sprite}}]}}]"
+            ));
+            assert!(sprite_names(&report).is_err());
+        }
+    }
 }

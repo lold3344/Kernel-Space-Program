@@ -228,15 +228,27 @@ mod tests {
         let draws = prepare(&scene);
         for draw in &draws[2..] {
             assert_eq!(draw.world_matrix, world);
-            assert!(draw.world_matrix[1][0] < 0.0, "negative X scale is preserved");
-            assert!(draw.world_matrix[0][1] < 0.0, "rotated negative Y scale is preserved");
+            assert!(
+                draw.world_matrix[1][0] < 0.0,
+                "negative X scale is preserved"
+            );
+            assert!(
+                draw.world_matrix[0][1] < 0.0,
+                "rotated negative Y scale is preserved"
+            );
             for (vertex, position) in draw.vertices.iter().zip(&scene.meshes[0].positions) {
                 assert_eq!(vertex.pos, *position);
             }
         }
         for submesh in 0..2 {
-            assert!(Arc::ptr_eq(&draws[submesh].vertices, &draws[submesh + 2].vertices));
-            assert!(Arc::ptr_eq(&draws[submesh].indices, &draws[submesh + 2].indices));
+            assert!(Arc::ptr_eq(
+                &draws[submesh].vertices,
+                &draws[submesh + 2].vertices
+            ));
+            assert!(Arc::ptr_eq(
+                &draws[submesh].indices,
+                &draws[submesh + 2].indices
+            ));
         }
     }
 

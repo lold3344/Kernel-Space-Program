@@ -59,10 +59,10 @@ pub fn with_canvas_spawners(
                 .ok_or_else(|| format!("{guid}: missing canvas wrapper {id}"))?;
             let canvas = &wrapper.data["MonoBehaviour"]["canvas"];
             if !canvas["guid"].is_badvalue()
-                || !canvas["fileID"]
+                || canvas["fileID"]
                     .as_i64()
                     .and_then(|id| prefab.document(id))
-                    .is_some_and(|d| d.class_id == 223)
+                    .is_none_or(|d| d.class_id != 223)
             {
                 return Err(format!("{guid}: wrapper {id} missing local Canvas"));
             }

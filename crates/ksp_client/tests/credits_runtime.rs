@@ -58,7 +58,13 @@ fn original_credits_scene_produces_serialized_text_draws_when_available() {
             bottom = bottom.min(vertex.pos[1]);
             top = top.max(vertex.pos[1]);
         }
-        let tolerance = mesh.character_size / mesh.font_size as f32;
+        let tolerance = mesh.character_size / 10.0;
+        let height_px = (top - bottom) / tolerance;
+        assert!(
+            (height_px - draw.texture.height as f32).abs() < 1.001,
+            "TextMesh {id}: {height_px} font pixels in geometry, {} in texture",
+            draw.texture.height
+        );
         match mesh.anchor {
             TextAnchor::MiddleCenter => assert!(
                 (left + right).abs() < tolerance,
