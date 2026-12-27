@@ -263,9 +263,10 @@ impl UiComponents {
                 _ => {}
             }
             let enabled = if doc.class_id == 223 || doc.class_id == 114 {
-                match data["m_Enabled"].as_i64() {
-                    Some(0) => Some(false),
-                    Some(1) => Some(true),
+                match &data["m_Enabled"] {
+                    Yaml::Boolean(value) => Some(*value),
+                    Yaml::Integer(0) => Some(false),
+                    Yaml::Integer(1) => Some(true),
                     _ => {
                         diagnostic("m_Enabled", "missing or invalid enabled state");
                         None
@@ -295,6 +296,25 @@ impl UiComponents {
             for field in required {
                 if matches!(data[*field], Yaml::BadValue | Yaml::Null) {
                     diagnostic(field, "missing value");
+                }
+            }
+            if kind == ComponentKind::RectTransform {
+                let father = &data["m_Father"];
+                if !matches!(father, Yaml::BadValue | Yaml::Null) && father["fileID"].is_badvalue() {
+                    diagnostic("m_Father.fileID", "missing reference ID");
+                }
+                match &data["m_Children"] {
+                    Yaml::Array(children) => {
+                        for (i, child) in children.iter().enumerate() {
+                            if child["fileID"].is_badvalue() {
+                                diagnostic(&format!("m_Children[{i}].fileID"), "missing reference ID");
+                            } else if child["fileID"].as_i64() == Some(0) {
+                                diagnostic(&format!("m_Children[{i}]"), "null reference");
+                            }
+                        }
+                    }
+                    Yaml::BadValue | Yaml::Null => {}
+                    _ => diagnostic("m_Children", "expected a list of references"),
                 }
             }
             if doc.class_id == 114 && !matches!(data["m_Script"], Yaml::BadValue | Yaml::Null) {
