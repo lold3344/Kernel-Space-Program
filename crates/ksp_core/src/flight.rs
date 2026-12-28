@@ -68,16 +68,34 @@ impl Vessels {
         self.capacity
     }
 
-    /// Adds a state without reallocating; panics if capacity is exhausted.
-    pub fn add(&mut self, state: VesselState) -> usize {
-        assert!(self.len() < self.capacity, "vessel capacity exhausted");
-        assert!(
-            finite(&state.position)
-                && finite(&state.velocity)
-                && finite(&state.orientation)
-                && finite(&state.angular_velocity)
-                && state.inertia.iter().all(|x| x.is_finite() && *x > 0.0)
-        );
+    /// Adds a state without reallocating. Returns a typed error when capacity
+    /// is exhausted or when the state contains non-finite / non-positive
+    /// values; the previous authoritative state is left unchanged.
+    pub fn add(&mut self, state: VesselState) -> Result<usize, crate::vessel::VesselError> {
+        if self.len() >= self.capacity {
+            return Err(crate::vessel::VesselError::VesselCapacityExceeded);
+        }
+        if !finite(&state.position) || !finite(&state.velocity) || !finite(&state.orientation) {
+            return Err(crate::vessel::VesselError::InvalidState(
+                "position, velocity and orientation must be finite",
+            ));
+        }
+        if !finite(&state.angular_velocity) {
+            return Err(crate::vessel::VesselError::InvalidState(
+                "angular velocity must be finite",
+            ));
+        }
+        if !state.inertia.iter().all(|x| x.is_finite() && *x > 0.0) {
+            return Err(crate::vessel::VesselError::InvalidState(
+                "inertia components must be finite and positive",
+            ));
+        }
+        let norm = state.orientation.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !(norm.is_finite() && norm > 0.0) {
+            return Err(crate::vessel::VesselError::InvalidState(
+                "orientation quaternion must be non-zero and finite",
+            ));
+        }
         let q = normalize(state.orientation);
         let index = self.len();
         for axis in 0..3 {
@@ -89,7 +107,7 @@ impl Vessels {
         for (axis, value) in q.into_iter().enumerate() {
             self.orientation[axis].push(value);
         }
-        index
+        Ok(index)
     }
 
     pub fn state(&self, index: usize) -> VesselState {
@@ -554,7 +572,7 @@ mod tests {
         let mut initial = state();
         initial.position = [10.0, 0.0, 0.0];
         initial.orientation = [0.5_f64.sqrt(), 0.0, 0.0, 0.5_f64.sqrt()];
-        body.add(initial);
+        body.add(initial).unwrap();
         let integrator = FlightIntegrator::new(1.0, 1.0);
         let mut mass = 3.5;
         let first = powered_tick(
@@ -646,7 +664,7 @@ mod tests {
         let mut body = Vessels::with_capacity(1);
         let mut initial = state();
         initial.orientation = [0.5_f64.sqrt(), 0.0, 0.0, 0.5_f64.sqrt()];
-        body.add(initial);
+        body.add(initial).unwrap();
         let mut controller = AttitudeHold::new([1.0; 3], [0.0; 3], [0.0; 3], [10.0; 3]);
         let nozzles = [Nozzle {
             position: [1.0, 0.0, 0.0],
@@ -747,7 +765,7 @@ mod tests {
             },
         ];
         let mut body = Vessels::with_capacity(1);
-        body.add(state());
+        body.add(state()).unwrap();
         let mut mass = 3.5;
         let mut burns = [BurnResult::default(); 2];
         powered_tick_multiple(
@@ -801,7 +819,7 @@ mod tests {
         let mut v = Vessels::with_capacity(1);
         let mut s = state();
         s.velocity = [0.0, 1.0, 0.0];
-        v.add(s);
+        v.add(s).unwrap();
         let sim = FlightIntegrator::new(std::f64::consts::TAU / 4096.0, 1.0);
         for _ in 0..4096 {
             sim.tick(&mut v, &[input()]);
@@ -813,8 +831,8 @@ mod tests {
     #[test]
     fn constant_force_and_mass_are_per_vessel() {
         let mut v = Vessels::with_capacity(2);
-        v.add(state());
-        v.add(state());
+        v.add(state()).unwrap();
+        v.add(state()).unwrap();
         let sim = FlightIntegrator::new(0.1, 0.0);
         let inputs = [
             TickInput {
@@ -836,7 +854,7 @@ mod tests {
         let mut v = Vessels::with_capacity(1);
         let mut s = state();
         s.inertia = [1.0, 1.0, 2.0];
-        v.add(s);
+        v.add(s).unwrap();
         let sim = FlightIntegrator::new(0.01, 0.0);
         let t = TickInput {
             torque: [0.0, 0.0, 2.0],
@@ -857,6 +875,6 @@ mod tests {
         let mut v = Vessels::with_capacity(1);
         let mut s = state();
         s.inertia[0] = 0.0;
-        v.add(s);
+        v.add(s).unwrap();
     }
 }

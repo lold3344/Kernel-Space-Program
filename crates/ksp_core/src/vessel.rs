@@ -15,6 +15,9 @@ pub enum VesselError {
     Part(PartError),
     InvalidVessel(VesselId),
     VesselCapacityExceeded,
+    /// A vessel state passed to [`Vessels::add`] contains non-finite or
+    /// non-positive values and cannot be inserted safely.
+    InvalidState(&'static str),
 }
 
 /// A forest and parallel dense arrays of vessel roots and part owners.

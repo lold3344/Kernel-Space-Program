@@ -86,7 +86,7 @@ fn preallocated_operations_do_not_allocate() {
         orientation: [1.0, 0.0, 0.0, 0.0],
         angular_velocity: [0.0, 0.0, 0.1],
         inertia: [1.0; 3],
-    });
+    }).unwrap();
     let integrator = FlightIntegrator::new(0.01, 1.0);
     let inputs = [TickInput {
         force: [1.0, 0.0, 0.0],
@@ -201,7 +201,8 @@ fn multi_engine_tick_with_wheel_and_rcs_does_not_allocate() {
         orientation: [1.0, 0.0, 0.0, 0.0],
         angular_velocity: [0.0; 3],
         inertia: [1.0; 3],
-    });
+    })
+    .unwrap();
     let integrator = FlightIntegrator::new(1.0, 0.0);
     let mut mass = 5.0;
 
@@ -305,7 +306,8 @@ fn powered_and_depleted_ticks_do_not_allocate() {
         orientation: [1.0, 0.0, 0.0, 0.0],
         angular_velocity: [0.0; 3],
         inertia: [1.0; 3],
-    });
+    })
+    .unwrap();
     let integrator = FlightIntegrator::new(1.0, 1.0);
     let mut mass = 3.0;
     let mut decouplers = Decouplers::with_capacity(1);

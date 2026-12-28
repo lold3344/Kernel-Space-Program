@@ -2,14 +2,11 @@ use ksp_assets::{install_root, SceneAssets, guid::GuidIndex};
 use ksp_launcher::scene_cache::{CacheStatus, SceneCache};
 
 #[test]
+#[ignore = "external input: requires KSP_DIR pointing at the KSP export root"]
 fn original_tracking_station_expands_the_serialized_knowledge_base_canvas() {
-    let root = match install_root() {
-        Some(r) => r.join("Assets"),
-        None => {
-            eprintln!("test skipped: set KSP_DIR to the KSP export root");
-            return;
-        }
-    };
+    let root = install_root()
+        .expect("external KSP input unavailable: set KSP_DIR to the KSP export root")
+        .join("Assets");
 
     let index = GuidIndex::scan(&root).expect("index original assets");
     let path = root.join("_Scenes/trackingStation.unity");
@@ -71,14 +68,11 @@ fn original_tracking_station_expands_the_serialized_knowledge_base_canvas() {
 }
 
 #[test]
+#[ignore = "external input: requires KSP_DIR pointing at the KSP export root"]
 fn original_scenes_expand_from_cached_documents() {
-    let root = match install_root() {
-        Some(r) => r.join("Assets"),
-        None => {
-            eprintln!("test skipped: set KSP_DIR to the KSP export root");
-            return;
-        }
-    };
+    let root = install_root()
+        .expect("external KSP input unavailable: set KSP_DIR to the KSP export root")
+        .join("Assets");
     let index = GuidIndex::scan(&root).expect("index original assets");
     let temp = tempfile::tempdir().expect("create cache directory");
     let cache = SceneCache::new(temp.path());

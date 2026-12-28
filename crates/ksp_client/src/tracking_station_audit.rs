@@ -1,12 +1,12 @@
 //! Read-only inventory of the original Tracking Station scene and its spawner prefab links.
 
-use std::path::{Path, PathBuf};
-
 use ksp_assets::{
+    install_root,
     SceneAssets,
     guid::GuidIndex,
     unity::{Document, Scene},
 };
+use std::path::PathBuf;
 
 pub const TRACKING_STATION_SCENE: &str = "trackingStation.unity";
 pub const TRACKING_STATION_SPAWNER: &str = "TrackingStationSpawner";
@@ -152,15 +152,11 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "external input: requires KSP_DIR pointing at the KSP export root"]
     fn original_tracking_station_has_deterministic_loader_inventory() {
-        let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
-        if !root.is_dir() {
-            eprintln!(
-                "Original KSP assets unavailable at {}; audit skipped",
-                root.display()
-            );
-            return;
-        }
+        let root = install_root()
+            .expect("external KSP input unavailable: set KSP_DIR to the KSP export root")
+            .join("Assets");
         let scene_path = root.join("_Scenes").join(TRACKING_STATION_SCENE);
         let first = load_tracking_station_audit(&scene_path, root).unwrap();
         let second = load_tracking_station_audit(&scene_path, root).unwrap();
