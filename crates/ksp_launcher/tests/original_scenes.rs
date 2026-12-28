@@ -1,20 +1,17 @@
-use std::path::Path;
-
-use ksp_assets::{SceneAssets, guid::GuidIndex};
+use ksp_assets::{install_root, SceneAssets, guid::GuidIndex};
 use ksp_launcher::scene_cache::{CacheStatus, SceneCache};
 
 #[test]
 fn original_tracking_station_expands_the_serialized_knowledge_base_canvas() {
-    let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
-    if !root.is_dir() {
-        eprintln!(
-            "Original KSP assets unavailable at {}; test skipped",
-            root.display()
-        );
-        return;
-    }
+    let root = match install_root() {
+        Some(r) => r.join("Assets"),
+        None => {
+            eprintln!("test skipped: set KSP_DIR to the KSP export root");
+            return;
+        }
+    };
 
-    let index = GuidIndex::scan(root).expect("index original assets");
+    let index = GuidIndex::scan(&root).expect("index original assets");
     let path = root.join("_Scenes/trackingStation.unity");
     let cache_dir = tempfile::tempdir().expect("create scene cache directory");
     let source = SceneCache::new(cache_dir.path())
@@ -75,15 +72,14 @@ fn original_tracking_station_expands_the_serialized_knowledge_base_canvas() {
 
 #[test]
 fn original_scenes_expand_from_cached_documents() {
-    let root = Path::new("C:/MGames/In Development/Kerbal Space Program/Assets");
-    if !root.is_dir() {
-        eprintln!(
-            "Original KSP assets unavailable at {}; test skipped",
-            root.display()
-        );
-        return;
-    }
-    let index = GuidIndex::scan(root).expect("index original assets");
+    let root = match install_root() {
+        Some(r) => r.join("Assets"),
+        None => {
+            eprintln!("test skipped: set KSP_DIR to the KSP export root");
+            return;
+        }
+    };
+    let index = GuidIndex::scan(&root).expect("index original assets");
     let temp = tempfile::tempdir().expect("create cache directory");
     let cache = SceneCache::new(temp.path());
     for name in [

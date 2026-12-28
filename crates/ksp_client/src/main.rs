@@ -963,7 +963,7 @@ fn bind_scene_scripts(
     proxy: &EventLoopProxy<LoadEvent>,
 ) -> Result<ScriptScene, String> {
     let managed = crate::ksp_install::managed_assembly()?;
-    let app_root = crate::ksp_install::app_root();
+    let app_root = crate::ksp_install::app_root().unwrap_or_default();
     let mut rt = runtime::ScriptRuntime::load(&managed, app_root)?;
     let report = scene_bind::bind_scene(&mut rt, scene, graph, index)?;
     let _ = proxy.send_event(LoadEvent::Progress(format!(
@@ -2338,7 +2338,7 @@ mod tests {
             Ok(path) => path,
             Err(_) => return,
         };
-        let app_root = crate::ksp_install::app_root();
+        let app_root = crate::ksp_install::app_root().unwrap_or_default();
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
@@ -2434,7 +2434,7 @@ mod tests {
             Ok(path) => path,
             Err(_) => return,
         };
-        let app_root = crate::ksp_install::app_root();
+        let app_root = crate::ksp_install::app_root().unwrap_or_default();
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
@@ -2466,7 +2466,7 @@ mod tests {
             Ok(path) => path,
             Err(_) => return,
         };
-        let app_root = crate::ksp_install::app_root();
+        let app_root = crate::ksp_install::app_root().unwrap_or_default();
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),

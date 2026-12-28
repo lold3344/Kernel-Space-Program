@@ -14,16 +14,11 @@ pub mod texture;
 pub mod ui;
 pub mod unity;
 
-/// KSP asset root for tests that read real files. Uses `KSP_DIR`, falling back
-/// to the standard AssetRipper export. Returns `Some` only when the directory
-/// exists; `None` tells the test that game data is unavailable on this machine
-/// so it can be ignored instead of failing silently.
+/// KSP asset root. Uses `KSP_DIR` only; no machine-specific fallback path is
+/// embedded. Returns `Some` when the directory exists so tests can skip
+/// explicitly when game data is unavailable.
 pub fn install_root() -> Option<std::path::PathBuf> {
-    let root = std::env::var("KSP_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from("C:/MGames/In Development/Kerbal Space Program")
-        });
+    let root = std::path::PathBuf::from(std::env::var("KSP_DIR").ok()?);
     std::path::Path::new(&root).is_dir().then_some(root)
 }
 

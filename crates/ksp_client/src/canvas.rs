@@ -1,7 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 fn ksp_font() -> Option<std::path::PathBuf> {
-    let root = std::path::Path::new(r"C:\MGames\In Development\Kerbal Space Program\Assets\Font");
+    let root = ksp_assets::install_root()?.join("Assets").join("Font");
     [
         root.join("calibrib.ttf"),
         root.join("calibri.ttf"),
