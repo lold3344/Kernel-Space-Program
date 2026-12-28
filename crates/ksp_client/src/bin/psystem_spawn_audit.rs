@@ -16,10 +16,10 @@ use yaml_rust2::Yaml;
 fn serialized_references(value: &Yaml, output: &mut Vec<(i64, Option<String>)>) {
     match value {
         Yaml::Hash(mapping) => {
-            if let Some(file_id) = value["fileID"].as_i64() {
-                if file_id != 0 {
-                    output.push((file_id, value["guid"].as_str().map(str::to_owned)));
-                }
+            if let Some(file_id) = value["fileID"].as_i64()
+                && file_id != 0
+            {
+                output.push((file_id, value["guid"].as_str().map(str::to_owned)));
             }
             for child in mapping.values() {
                 serialized_references(child, output);

@@ -1267,7 +1267,10 @@ fn linear_layout(
     let node = nodes.get(&go).filter(|n| n.active_in_hierarchy)?;
     let rt = node.rect_transform.as_ref()?;
     let mut parent = RectTransformLayout::from_yaml(rt).ok()?;
-    let (group, main, cross) = match (scripts.get(&(go, HORIZONTAL_GROUP)), scripts.get(&(go, VERTICAL_GROUP))) {
+    let (group, main, cross) = match (
+        scripts.get(&(go, HORIZONTAL_GROUP)),
+        scripts.get(&(go, VERTICAL_GROUP)),
+    ) {
         (Some(group), None) => (group, 0, 1),
         (None, Some(group)) => (group, 1, 0),
         _ => return None,
@@ -1342,26 +1345,26 @@ fn linear_layout(
         items.reverse();
     }
     let origin = [left, top];
-    let opposite = [right, bottom];
     let start = [left + right, top + bottom];
-    let available = [parent.size_delta[0] - start[0], parent.size_delta[1] - start[1]];
     let min_cross = items
         .iter()
         .map(|i| start[cross] + i.min[cross])
         .fold(0., f64::max);
     // The cross axis fits the largest child, while the main axis sums every child
     // plus the gaps between them.
-    let min = std::array::from_fn(|axis| {
+    let min: [f64; 2] = std::array::from_fn(|axis| {
         if axis == main {
-            start[axis] + spacing * (items.len() - 1) as f64
+            start[axis]
+                + spacing * (items.len() - 1) as f64
                 + items.iter().map(|i| i.min[axis]).sum::<f64>()
         } else {
             min_cross
         }
     });
-    let preferred = std::array::from_fn(|axis| {
+    let preferred: [f64; 2] = std::array::from_fn(|axis| {
         if axis == main {
-            start[axis] + spacing * (items.len() - 1) as f64
+            start[axis]
+                + spacing * (items.len() - 1) as f64
                 + items.iter().map(|i| i.preferred[axis]).sum::<f64>()
         } else {
             start[axis] + items.iter().map(|i| i.preferred[axis]).fold(0., f64::max)
@@ -1375,7 +1378,12 @@ fn linear_layout(
             _ => None,
         };
         parent.size_delta = [
-            fit("m_HorizontalFit", parent.size_delta[0], min[0], preferred[0])?,
+            fit(
+                "m_HorizontalFit",
+                parent.size_delta[0],
+                min[0],
+                preferred[0],
+            )?,
             fit("m_VerticalFit", parent.size_delta[1], min[1], preferred[1])?,
         ];
     }
@@ -1384,29 +1392,42 @@ fn linear_layout(
         return None;
     }
     // Interpolate minimum to preferred sizes, then share any surplus by weight.
-    let fraction = std::array::from_fn(|axis| {
-        if preferred[axis] > min[axis] {
-            ((parent.size_delta[axis] - min[axis]) / (preferred[axis] - min[axis])).clamp(0., 1.)
-        } else {
-            0.
-        }
-    });
-    let surplus = (parent.size_delta[main] - preferred[main]).max(0.);
+    let available = [
+        parent.size_delta[0] - start[0],
+        parent.size_delta[1] - start[1],
+    ];
+    let gap = spacing * (items.len() - 1) as f64;
+    let minimum_children = items.iter().map(|i| i.min[main]).sum::<f64>();
+    let preferred_children = items.iter().map(|i| i.preferred[main]).sum::<f64>();
+    let fraction = if preferred_children > minimum_children {
+        ((available[main] - gap - minimum_children) / (preferred_children - minimum_children))
+            .clamp(0., 1.)
+    } else {
+        0.
+    };
+    let occupied_preferred = gap + preferred_children;
+    let available_main = available[main];
+    let surplus = (available_main - occupied_preferred).max(0.);
     let weight = items.iter().map(|i| i.flexible[main]).sum::<f64>();
     let align = [align_x, align_y];
     let mut cursor = origin[main]
         + if weight == 0. {
-            surplus * align[main]
+            (available_main - occupied_preferred).max(0.) * align[main]
         } else {
             0.
         };
     let mut result = vec![(node.transform_id, parent)];
     for item in items {
-        let mut size = std::array::from_fn(|axis| {
-            item.min[axis] + fraction[axis] * (item.preferred[axis] - item.min[axis])
-        });
-        size[main] += surplus * item.flexible[main] / weight;
-        size[cross] = size[cross].clamp(item.min[cross], item.preferred[cross]);
+        let mut size = item.min;
+        size[main] += fraction * (item.preferred[main] - item.min[main]);
+        if weight > 0. {
+            size[main] += surplus * item.flexible[main] / weight;
+        }
+        size[cross] = if expand[cross] || item.flexible[cross] > 0. {
+            available[cross].max(item.min[cross])
+        } else {
+            available[cross].clamp(item.min[cross], item.preferred[cross])
+        };
         let cross_offset = origin[cross] + (available[cross] - size[cross]) * align[cross];
         let x = if main == 0 { cursor } else { cross_offset };
         let y = if main == 0 { cross_offset } else { cursor };
@@ -1414,7 +1435,10 @@ fn linear_layout(
         layout.anchor_min = [0., 1.];
         layout.anchor_max = [0., 1.];
         layout.size_delta = size;
-        layout.anchored_position = [x + size[0] * layout.pivot[0], -y - size[1] * (1. - layout.pivot[1])];
+        layout.anchored_position = [
+            x + size[0] * layout.pivot[0],
+            -y - size[1] * (1. - layout.pivot[1]),
+        ];
         result.push((item.id, layout));
         cursor += size[main] + spacing;
     }
@@ -1442,88 +1466,11 @@ fn fitted_layouts(
         }
     }
     let mut layouts = HashMap::new();
-    for (&(go, kind), &group) in &scripts {
-        if kind == HORIZONTAL_GROUP {
-            if let Some(row) = horizontal_layout(assets, nodes, &scripts, go) {
-                layouts.extend(row);
-            }
-            continue;
-        }
-        // Preserve the fixed-width, minimum-height vertical fitter path.
-        if kind != VERTICAL_GROUP {
-            continue;
-        }
-        let Some(fitter) = scripts.get(&(go, CONTENT_FITTER)) else {
-            continue;
-        };
-        if fitter["m_HorizontalFit"].as_i64() != Some(0)
-            || fitter["m_VerticalFit"].as_i64() != Some(1)
-            || group["m_ChildControlHeight"].as_i64() == Some(0)
-            || group["m_ChildControlWidth"].as_i64() == Some(0)
+    for &(go, kind) in scripts.keys() {
+        if matches!(kind, HORIZONTAL_GROUP | VERTICAL_GROUP)
+            && let Some(group_layout) = linear_layout(assets, nodes, &scripts, go)
         {
-            continue;
-        }
-        let Some(node) = nodes.get(&go).filter(|n| n.active_in_hierarchy) else {
-            continue;
-        };
-        let Some(rt) = &node.rect_transform else {
-            continue;
-        };
-        let Ok(mut parent) = RectTransformLayout::from_yaml(rt) else {
-            continue;
-        };
-        if parent.anchor_min != parent.anchor_max || parent.size_delta[0] <= 0. {
-            continue;
-        }
-        let number = |v: &yaml_rust2::Yaml| {
-            v.as_f64()
-                .or_else(|| v.as_i64().map(|n| n as f64))
-                .filter(|n| n.is_finite())
-        };
-        let padding = &group["m_Padding"];
-        let [left, right, top, bottom] = ["m_Left", "m_Right", "m_Top", "m_Bottom"]
-            .map(|key| number(&padding[key]).unwrap_or(0.));
-        let spacing = number(&group["m_Spacing"]).unwrap_or(0.);
-        let width = parent.size_delta[0] - left - right;
-        // A missing layout input makes the entire fit indeterminate, not a zero-height row.
-        let fit = || {
-            let mut rows = Vec::new();
-            let mut cursor = top;
-            for child in rt["m_Children"].as_vec()? {
-                let doc = assets.documents.resolve_local(child)?;
-                let raw = &doc.data["RectTransform"];
-                let owner = raw["m_GameObject"]["fileID"].as_i64()?;
-                if !nodes.get(&owner)?.active_in_hierarchy {
-                    continue;
-                }
-                let element = scripts.get(&(owner, LAYOUT_ELEMENT))?;
-                if element["m_IgnoreLayout"].as_i64() == Some(1) {
-                    continue;
-                }
-                let height = number(&element["m_MinHeight"]).filter(|h| *h >= 0.)?;
-                let min_width = number(&element["m_MinWidth"]).filter(|w| *w >= 0.)?;
-                let mut row = RectTransformLayout::from_yaml(raw).ok()?;
-                if !rows.is_empty() {
-                    cursor += spacing;
-                }
-                row.anchor_min = [0., 1.];
-                row.anchor_max = [0., 1.];
-                row.size_delta = [width.max(min_width), height];
-                row.anchored_position = [
-                    left + row.size_delta[0] * row.pivot[0],
-                    -cursor - height * (1. - row.pivot[1]),
-                ];
-                rows.push((doc.file_id, row));
-                cursor += height;
-            }
-            Some((cursor + bottom, rows))
-        };
-        if let Some((height, rows)) = fit()
-            && !rows.is_empty()
-        {
-            parent.size_delta[1] = height;
-            layouts.insert(node.transform_id, parent);
-            layouts.extend(rows);
+            layouts.extend(group_layout);
         }
     }
     layouts

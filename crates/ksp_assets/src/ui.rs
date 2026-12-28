@@ -300,14 +300,18 @@ impl UiComponents {
             }
             if kind == ComponentKind::RectTransform {
                 let father = &data["m_Father"];
-                if !matches!(father, Yaml::BadValue | Yaml::Null) && father["fileID"].is_badvalue() {
+                if !matches!(father, Yaml::BadValue | Yaml::Null) && father["fileID"].is_badvalue()
+                {
                     diagnostic("m_Father.fileID", "missing reference ID");
                 }
                 match &data["m_Children"] {
                     Yaml::Array(children) => {
                         for (i, child) in children.iter().enumerate() {
                             if child["fileID"].is_badvalue() {
-                                diagnostic(&format!("m_Children[{i}].fileID"), "missing reference ID");
+                                diagnostic(
+                                    &format!("m_Children[{i}].fileID"),
+                                    "missing reference ID",
+                                );
                             } else if child["fileID"].as_i64() == Some(0) {
                                 diagnostic(&format!("m_Children[{i}]"), "null reference");
                             }
