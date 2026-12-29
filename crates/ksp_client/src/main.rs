@@ -963,7 +963,7 @@ fn bind_scene_scripts(
     proxy: &EventLoopProxy<LoadEvent>,
 ) -> Result<ScriptScene, String> {
     let managed = crate::ksp_install::managed_assembly()?;
-    let app_root = crate::ksp_install::app_root().unwrap_or_default();
+    let app_root = crate::ksp_install::app_root()?;
     let mut rt = runtime::ScriptRuntime::load(&managed, app_root)?;
     let report = scene_bind::bind_scene(&mut rt, scene, graph, index)?;
     let _ = proxy.send_event(LoadEvent::Progress(format!(
@@ -2327,18 +2327,18 @@ mod tests {
 
     /// End-to-end proof of the interpreter bridge: load the real
     /// `Assembly-CSharp.dll`, instantiate `LoadingScreen`, and run its `Awake`
-    /// through the Unity host hook. Skips silently when the KSP install or the
-    /// DLL is unavailable on this machine. This test is the canary for which
-    /// host icalls `Awake` still needs — run it and read `unhandled`.
+    /// through the Unity host hook. Requires a local KSP install configured
+    /// with `KSP_DIR`; this is the canary for which host icalls `Awake` still
+    /// needs — run it and read `unhandled`.
     #[test]
+    #[ignore = "external input: requires KSP_DIR and Assembly-CSharp.dll"]
     fn loading_screen_awake_runs_through_interpreter() {
         use super::runtime::ScriptRuntime;
 
-        let managed = match crate::ksp_install::managed_assembly() {
-            Ok(path) => path,
-            Err(_) => return,
-        };
-        let app_root = crate::ksp_install::app_root().unwrap_or_default();
+        let managed = crate::ksp_install::managed_assembly()
+            .expect("external KSP input unavailable: set KSP_DIR to the KSP export root");
+        let app_root = crate::ksp_install::app_root()
+            .expect("KSP application root must resolve when managed assembly is available");
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
@@ -2427,14 +2427,14 @@ mod tests {
     /// Diagnostic: trace TMPro.TextMeshProUGUI.OnEnable with tracing on.
     /// Run with `cargo test -p ksp_client dump_tmp_onenable -- --nocapture`.
     #[test]
+    #[ignore = "external input: requires KSP_DIR and Assembly-CSharp.dll"]
     fn dump_tmp_onenable() {
         use super::runtime::ScriptRuntime;
 
-        let managed = match crate::ksp_install::managed_assembly() {
-            Ok(path) => path,
-            Err(_) => return,
-        };
-        let app_root = crate::ksp_install::app_root().unwrap_or_default();
+        let managed = crate::ksp_install::managed_assembly()
+            .expect("external KSP input unavailable: set KSP_DIR to the KSP export root");
+        let app_root = crate::ksp_install::app_root()
+            .expect("KSP application root must resolve when managed assembly is available");
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
@@ -2456,17 +2456,17 @@ mod tests {
     }
 
     /// Diagnostic: trace TMPro.TextMeshProUGUI.Awake and dump the last CIL
-    /// instructions on failure, to pinpoint the `Ref + R4` struct-abyss.
+    /// instructions on failure, to pinpoint the `Ref + R4` struct issue.
     /// Run with `cargo test -p ksp_client dump_tmp_awake -- --nocapture`.
     #[test]
+    #[ignore = "external input: requires KSP_DIR and Assembly-CSharp.dll"]
     fn dump_tmp_awake() {
         use super::runtime::ScriptRuntime;
 
-        let managed = match crate::ksp_install::managed_assembly() {
-            Ok(path) => path,
-            Err(_) => return,
-        };
-        let app_root = crate::ksp_install::app_root().unwrap_or_default();
+        let managed = crate::ksp_install::managed_assembly()
+            .expect("external KSP input unavailable: set KSP_DIR to the KSP export root");
+        let app_root = crate::ksp_install::app_root()
+            .expect("KSP application root must resolve when managed assembly is available");
         let mut rt = match ScriptRuntime::load(&managed, app_root) {
             Ok(rt) => rt,
             Err(e) => panic!("runtime load failed: {e}"),
