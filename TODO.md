@@ -1,29 +1,26 @@
 # TODO — Kernel Space Program
 
-Статус по рабочим выводам аудита (KSP TECHNICAL AUDIT REPORT, Part 2 и Part 3).
-Что не перечислено здесь, — не начато или находится в инструментальных репозиториях.
+Current status based on the KSP Technical Audit Report, Parts 2 and 3. This is the tracked status source referenced by `AGENTS.md`.
 
-## Креиты, закрытые текущей сессией
+## Part 2 status
 
-- **P-01 (Critical)** — жёстко закодированные пути `C:/MGames/...` и `C:/Steam/...` убраны из `ksp_install.rs`, `canvas.rs`, `ksp_assets/src/lib.rs`, `original_scenes.rs`, `tracking_station_audit.rs`. Пути разрешаются через `KSP_DIR` + реестр Steam только как найденный корень. Все вызовы `app_root()` в `main.rs` обновлены на `.unwrap_or_default()`.
-- **P-02 (High)** — `original_tracking_station_expands_the_serialized_knowledge_base_canvas`, `original_scenes_expand_from_cached_documents` и `original_tracking_station_has_deterministic_loader_inventory` помечены `#[ignore = "external input: requires KSP_DIR pointing at the KSP export root"]`; при отсутствии данных вызывается `expect()` с явной причиной, а не тихое `return`/`passed`.
-- **Q-01 (High, частично)** — `Vessels::add` в `flight.rs` теперь возвращает `Result<usize, VesselError>` и проверяет конечные/положительные координаты, скорость, угловую скорость, инерцию и ненулевую норму кватерниона до любой мутации состояния. Все существующие вызовы обновлены на `.unwrap()`. Добавлена вариация `VesselError::InvalidState(&'static str)` в `vessel.rs`.
+- **P-01 — Partially addressed.** Removed fixed developer paths from install and asset lookup. `KSP_DIR` is used for the KSP export; Steam assembly discovery uses an explicit `STEAM_DIR` or the Windows registry. `app_root()` call sites were updated. The workspace checks pass with the configured local export. Acceptance still needs a synthetic-root test and verification with an alternate install layout.
+- **P-02 — Partially addressed.** Two original-scene integration tests are marked `#[ignore]` with an external-input reason. `tracking_station_audit.rs` contains a similar test but is currently not wired into a Cargo target, so it is not counted or verified by workspace test runs. Add a separate documented external-input profile and report skipped tests explicitly.
+- **Q-01 — Partially addressed.** `Vessels::add` returns `Result<usize, VesselError>` and validates state before mutation. Its tests cover zero capacity, NaN/Infinity, invalid quaternions, capacity overflow, and valid insertion. Remaining panicking boundaries include `FlightIntegrator::new`, `tick`, powered tick inputs, and other APIs receiving imported or player-created state. Add typed errors and cover negative values, duplicate identity, and unchanged state after each rejected operation.
+- **D-01 — Addressed locally.** This file restores the status document referenced by `AGENTS.md`. It is intentionally force-added despite the repository ignore rule for `TODO.md`.
+- **A-01/A-02 — Open.** Connect `ksp_core` to a persistent client session and implement one craft route through editor, launch, flight, save, and Tracking Station.
+- **Q-02 — Open.** The existing staged-orbit test is an idealized scripted numerical regression, not player-controlled flight.
+- **Q-03 — Open.** Measure queue/device waits and establish a render-frame budget.
 
-## Пока не начато
+## Part 3 tooling status
 
-- **Q-01 (High, продолжение)** — добавить тесты `Vessels::add` для нулевой ёмкости, NaN/Inf, отрицательных значений, дублирующей личности (duplicate identity) и невалидного кватерниона; проверить, что состояние не мутирует после ошибки.
-- **Q-02 (High)** — интеграция управления полётом (throttle, attitude controls, staging input, pad release, ground collision, controllable camera) — отдельная большая задача.
-- **D-01 (Medium)** — `AGENTS.md` всё ещё ссылается на удалённый `TODO.md`. Этот файл `TODO.md` — восстановленный источник статуса; можно либо оставить как есть, либо вернуть те же сведения в `AGENTS.md` без ссылки на несуществующий файл.
-- **A-01/A-02 (High)** — связь сессии `ksp_core` с клиентом, один маршрут редактор → запуск → полёт → сохранение → Tracking Station.
-- **R-01 (Medium)** — совместимость рендеринга (RT/PT/DLSE цели), измерение фрейм-бюджета.
+- `unity-to-rust-tools`, latest recorded commit `8d9aaed`: U-02/U-03/U-04/U-06 remain open pending verified agent changes and checks.
+- `RustyDotNET`, latest recorded commit `efe4da4`: D-02/D-03/D-04/D-06 remain open pending verified agent changes and checks.
 
-## Инструментальные репозитории (Part 3)
+## Last verified workspace checks
 
-- `unity-to-rust-tools` — коммит `8d9aaed`; открыты: U-02/U-03/U-04/U-06 (индексная целостность, толерантный парсинг, clippy warnings).
-- `RustyDotNET` — коммит `efe4da4`; открыты: D-02/D-03/D-04/D-06 (враждебный корпус, контекст ошибок, проверка копии embedded copy).
+Date: 2026-12-29. `KSP_DIR` was set to the local KSP export root.
 
-## Последняя проверка
-
-`cargo test --workspace` — 324 passed, 1 ignored (P-02), 0 failed. Дата: 2026-12-29.
-`cargo clippy --workspace --all-targets -- -D warnings` — чисто.
-`cargo check --workspace` — чисто.
+- `cargo check --workspace` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo test --workspace` — passed; output included 1 ignored external-input test in the relevant integration target.
