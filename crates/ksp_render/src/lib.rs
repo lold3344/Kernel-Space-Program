@@ -2,6 +2,7 @@
 
 pub mod overlay;
 pub mod scene;
+pub mod timings;
 pub mod window;
 
 pub fn compile_wgsl(

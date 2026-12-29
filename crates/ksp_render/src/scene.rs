@@ -7,6 +7,7 @@
 //! changes. The render pass must have one color attachment and a depth attachment;
 //! clear depth to 0 and use reversed-Z projection. Viewport and scissor are dynamic.
 
+use crate::timings::{Metric, RenderTimings};
 use ash::{Device, vk};
 use gpu_allocator::{
     MemoryLocation,
@@ -105,6 +106,37 @@ impl Scene {
         height: u32,
         rgba: &[u8],
     ) -> Result<Self, String> {
+        unsafe {
+            Self::new_timed(
+                device,
+                allocator,
+                queue,
+                queue_family,
+                render_pass,
+                vertices,
+                indices,
+                width,
+                height,
+                rgba,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn new_timed(
+        device: &Device,
+        allocator: Arc<Mutex<Allocator>>,
+        queue: vk::Queue,
+        queue_family: u32,
+        render_pass: vk::RenderPass,
+        vertices: &[Vertex],
+        indices: &[u32],
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        timings: Option<&mut RenderTimings>,
+    ) -> Result<Self, String> {
         let pixels = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4));
@@ -149,7 +181,7 @@ impl Scene {
         (s.vertex, s.vertex_memory) = s.buffer(vb, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         (s.index, s.index_memory) = s.buffer(ib, vk::BufferUsageFlags::INDEX_BUFFER)?;
         let (staging, staging_mem) = s.buffer(rgba, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        let result = s.create_texture(queue, queue_family, width, height, staging);
+        let result = s.create_texture(queue, queue_family, width, height, staging, timings);
         device.destroy_buffer(staging, None);
         s.allocator
             .lock()
@@ -253,6 +285,7 @@ impl Scene {
         width: u32,
         height: u32,
         staging: vk::Buffer,
+        mut timings: Option<&mut RenderTimings>,
     ) -> Result<(), String> {
         let extent = vk::Extent3D {
             width,
@@ -380,9 +413,15 @@ impl Scene {
             self.device
                 .queue_submit(queue, &submit, vk::Fence::null())
                 .map_err(|e| e.to_string())?;
-            self.device
-                .queue_wait_idle(queue)
-                .map_err(|e| e.to_string())?;
+            let started = timings
+                .as_ref()
+                .filter(|timings| timings.enabled())
+                .map(|_| std::time::Instant::now());
+            let wait_result = self.device.queue_wait_idle(queue);
+            if let (Some(timings), Some(started)) = (timings.as_deref_mut(), started) {
+                timings.record(Metric::UploadWait, started.elapsed());
+            }
+            wait_result.map_err(|e| e.to_string())?;
             Ok(())
         })();
         self.device.destroy_command_pool(pool, None);
@@ -436,6 +475,18 @@ impl Scene {
         width: u32,
         height: u32,
         rgba: &[u8],
+    ) -> Result<(), String> {
+        unsafe { self.update_texture_timed(queue, family, width, height, rgba, None) }
+    }
+
+    pub(crate) unsafe fn update_texture_timed(
+        &mut self,
+        queue: vk::Queue,
+        family: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        mut timings: Option<&mut RenderTimings>,
     ) -> Result<(), String> {
         let extent = vk::Extent3D {
             width,
@@ -531,9 +582,15 @@ impl Scene {
             self.device
                 .queue_submit(queue, &submit, vk::Fence::null())
                 .map_err(|e| e.to_string())?;
-            self.device
-                .queue_wait_idle(queue)
-                .map_err(|e| e.to_string())?;
+            let started = timings
+                .as_ref()
+                .filter(|timings| timings.enabled())
+                .map(|_| std::time::Instant::now());
+            let wait_result = self.device.queue_wait_idle(queue);
+            if let (Some(timings), Some(started)) = (timings.as_deref_mut(), started) {
+                timings.record(Metric::UploadWait, started.elapsed());
+            }
+            wait_result.map_err(|e| e.to_string())?;
             self.device.destroy_command_pool(pool, None);
             Ok(())
         })();

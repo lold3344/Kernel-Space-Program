@@ -1982,11 +1982,12 @@ mod tests {
     use rustydotnet::values::Value;
 
     #[test]
+    #[ignore = "external input: requires a KSP install with original scene assets"]
     fn debug_ksploading_canvas_drops() {
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
-        let index = ksp_assets::guid::GuidIndex::scan(root.join("Assets")).unwrap();
+        let root =
+            ksp_assets::install_root().expect("external KSP input unavailable: configure KSP_DIR");
+        let index = ksp_assets::guid::GuidIndex::scan(root.join("Assets"))
+            .expect("external KSP Assets directory must be readable");
         for scene_name in ["ksploading", "kspMainMenu"] {
             let path = root
                 .join("Assets/_Scenes")
@@ -2026,15 +2027,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "external input: requires a KSP install and recovered settings data"]
     fn settings_cancel_hit_matches_expanded_controller_at_multiple_resolutions() {
         use super::{App, canvas, settings_scene};
         use ksp_assets::{SceneAssets, guid::GuidIndex};
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
-        if !settings_scene::settings_data_path().is_file() {
-            return;
-        }
+        let root =
+            ksp_assets::install_root().expect("external KSP input unavailable: configure KSP_DIR");
+        let settings_data = settings_scene::settings_data_path();
+        assert!(
+            settings_data.is_file(),
+            "external settings recovery data unavailable: expected {}",
+            settings_data.display()
+        );
         let assets = root.join("Assets");
         let index = GuidIndex::scan(&assets).unwrap();
         let yaml =
@@ -2087,14 +2091,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "external input: requires the original KSP main menu scene"]
     fn original_rotato_fixed_step_and_hierarchy() {
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
+        let root =
+            ksp_assets::install_root().expect("external KSP input unavailable: configure KSP_DIR");
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
-        let Ok(input) = std::fs::read_to_string(&path) else {
-            return;
-        };
+        let input = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "external KSP scene unavailable at {}: {error}",
+                path.display()
+            )
+        });
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
         let mut graph = SceneGraph::from_scene(&scene).unwrap();
         graph.set_active(171, true).unwrap();
@@ -2135,14 +2142,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "external input: requires the original KSP main menu scene"]
     fn stripped_bindings_recover_the_unique_animated_environment() {
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
+        let root =
+            ksp_assets::install_root().expect("external KSP input unavailable: configure KSP_DIR");
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
-        let Ok(input) = std::fs::read_to_string(&path) else {
-            return;
-        };
+        let input = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "external KSP scene unavailable at {}: {error}",
+                path.display()
+            )
+        });
         let scene = Scene::from_documents(unity::parse(&input).unwrap()).unwrap();
         let mut graph = SceneGraph::from_scene(&scene).unwrap();
         let root = graph
@@ -2190,14 +2200,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "external input: requires the original KSP main menu scene"]
     fn serialized_starting_area_is_used_without_name_matching() {
-        let Some(root) = ksp_assets::install_root() else {
-            return;
-        };
+        let root =
+            ksp_assets::install_root().expect("external KSP input unavailable: configure KSP_DIR");
         let path = root.join("Assets/_Scenes/kspMainMenu.unity");
-        let Ok(input) = std::fs::read_to_string(&path) else {
-            return;
-        };
+        let input = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "external KSP scene unavailable at {}: {error}",
+                path.display()
+            )
+        });
         let marker = "m_Script: {fileID: 11500000, guid: d981c5578599edd6e4c118844d28a503, type: 3}\n  m_Name:\n  m_EditorClassIdentifier:";
         assert!(input.contains(marker));
         let input = input.replacen(
@@ -2252,17 +2265,21 @@ mod tests {
     /// token resolved to a human-readable member name. Run with
     /// `cargo test -p ksp_client dump_loading_screen_awake -- --nocapture`.
     #[test]
+    #[ignore = "external input: requires KSP_DIR and Assembly-CSharp.dll"]
     fn dump_loading_screen_awake() {
         use rustydotnet::assembly::Assembly;
         use rustydotnet::il::{MethodBody, Operand};
         use rustydotnet::md_tables::{TableId, token_rid, token_table};
 
-        let dll = crate::ksp_install::managed_assembly();
-        let Ok(dll) = dll else { return };
+        let dll = crate::ksp_install::managed_assembly()
+            .expect("external KSP input unavailable: set KSP_DIR to the KSP export root");
         let name = dll.to_string_lossy().into_owned();
-        let Ok(data) = std::fs::read(&dll) else {
-            return;
-        };
+        let data = std::fs::read(&dll).unwrap_or_else(|error| {
+            panic!(
+                "external Assembly-CSharp.dll unavailable at {}: {error}",
+                dll.display()
+            )
+        });
         let asm = Assembly::load_bytes(data, &name).unwrap();
         let td = asm.find_typedef_by_fullname("LoadingScreen").unwrap();
         let target = std::env::var("DUMP_METHOD").unwrap_or_else(|_| "Awake".into());

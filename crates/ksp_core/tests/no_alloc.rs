@@ -234,6 +234,7 @@ fn multi_engine_tick_with_wheel_and_rcs_does_not_allocate() {
                 commands: &mut commands,
             }),
         )
+        .unwrap()
     });
     assert_eq!(allocations, 0);
     assert_eq!(burns[0].consumed_mass, 1.0);
@@ -327,6 +328,7 @@ fn powered_and_depleted_ticks_do_not_allocate() {
             &mut mass,
             None,
         )
+        .unwrap()
     });
     assert_eq!(allocations, 0);
     assert_eq!(burn.thrust, 1.0);
@@ -353,6 +355,7 @@ fn powered_and_depleted_ticks_do_not_allocate() {
             &mut mass,
             None,
         )
+        .unwrap()
     });
     assert_eq!(allocations, 0);
     assert_eq!(burn.thrust, 0.0);

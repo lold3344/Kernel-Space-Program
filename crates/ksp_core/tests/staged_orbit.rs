@@ -89,7 +89,8 @@ fn run_launch(dt: f64, steps_per_second: usize) -> (VesselState, f64, f64) {
             },
             &mut mass,
             None,
-        );
+        )
+        .unwrap();
         assert!(burn.thrust > 0.0);
         consumed_first += burn.consumed_mass;
         assert!(
@@ -130,7 +131,8 @@ fn run_launch(dt: f64, steps_per_second: usize) -> (VesselState, f64, f64) {
             },
             &mut mass,
             None,
-        );
+        )
+        .unwrap();
         assert!(burn.thrust > 0.0);
         consumed_second += burn.consumed_mass;
         assert!(

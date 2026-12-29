@@ -296,8 +296,10 @@ pub struct RcsActuation<'a> {
 /// of initial and final mass; inertia is held fixed. No engine offset torque,
 /// staging, RCS, wheel momentum or electrical consumption is modeled. Wheel
 /// controller history should be reset by the caller when changing modes.
-/// Invalid arguments panic. In particular, an inconsistent mass can panic after
-/// tanks have already been drained; ticks are not transactional.
+/// Invalid explicit arguments return [`PoweredTickError`] before any tick state
+/// is mutated. Runtime failures after a burn starts can still leave resources,
+/// mass, body state, outputs, controller history or RCS commands partially
+/// updated; ticks are not fully transactional.
 #[allow(clippy::too_many_arguments)]
 pub fn powered_tick(
     integrator: &FlightIntegrator,
@@ -309,11 +311,11 @@ pub fn powered_tick(
     engine: PoweredEngine,
     mass: &mut f64,
     hold: Option<WheelHold<'_>>,
-) -> crate::propulsion::BurnResult {
-    powered_tick_with_rcs(
+) -> Result<crate::propulsion::BurnResult, PoweredTickError> {
+    Ok(powered_tick_with_rcs(
         integrator, body, vessel, store, resources, propulsion, engine, mass, hold, None,
-    )
-    .0
+    )?
+    .0)
 }
 
 /// Like [`powered_tick`], but optionally allocates the wheel hold's residual
@@ -336,9 +338,9 @@ pub fn powered_tick_with_rcs(
     mass: &mut f64,
     hold: Option<WheelHold<'_>>,
     rcs: Option<RcsActuation<'_>>,
-) -> (crate::propulsion::BurnResult, crate::autopilot::Wrench) {
+) -> Result<(crate::propulsion::BurnResult, crate::autopilot::Wrench), PoweredTickError> {
     let mut burns = [crate::propulsion::BurnResult::default()];
-    let wrench = powered_tick_multiple(
+    let wrench = try_powered_tick_multiple(
         integrator,
         body,
         vessel,
@@ -350,8 +352,27 @@ pub fn powered_tick_with_rcs(
         mass,
         hold,
         rcs,
-    );
-    (burns[0], wrench)
+    )?;
+    Ok((burns[0], wrench))
+}
+
+/// Explicit powered-tick arguments that failed preflight validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoweredTickError {
+    BodyShape { vessels: usize },
+    OutputShape { engines: usize, burns: usize },
+    InvalidMass,
+    DuplicateEngine { index: usize },
+    InvalidThrottle { index: usize },
+    InvalidDirection { index: usize },
+    InvalidEngine { index: usize },
+    EngineOwnership { index: usize },
+    InvalidHoldTarget,
+    InvalidHoldLimits,
+    InvalidRcsRequester,
+    InvalidRcsParameters,
+    RcsShape { nozzles: usize, commands: usize },
+    InvalidNozzle { index: usize },
 }
 
 /// Advance one vessel once with any number of engines, wheel hold, and optional RCS.
@@ -361,11 +382,12 @@ pub fn powered_tick_with_rcs(
 /// are permitted. The mass, coordinate, actuator and modeling limitations of
 /// [`powered_tick_with_rcs`] apply. No allocation is performed by this function.
 ///
-/// This operation is not transactional: a runtime failure (including mass
-/// exhaustion, arithmetic overflow, routing or integration failure) can leave
-/// resources, mass, outputs, controller history or commands partially updated.
+/// Explicit argument validation completes before any mutation. This does not
+/// make execution transactional: runtime arithmetic or routing failures after
+/// the first engine burn can leave resources, mass, outputs, controller history
+/// or commands partially updated.
 #[allow(clippy::too_many_arguments)]
-pub fn powered_tick_multiple(
+pub fn try_powered_tick_multiple(
     integrator: &FlightIntegrator,
     body: &mut Vessels,
     vessel: crate::vessel::VesselId,
@@ -377,47 +399,77 @@ pub fn powered_tick_multiple(
     mass: &mut f64,
     hold: Option<WheelHold<'_>>,
     rcs: Option<RcsActuation<'_>>,
-) -> crate::autopilot::Wrench {
-    assert_eq!(body.len(), 1);
-    assert_eq!(engines.len(), burns.len());
-    assert!(mass.is_finite() && *mass > 0.0);
+) -> Result<crate::autopilot::Wrench, PoweredTickError> {
+    if body.len() != 1 {
+        return Err(PoweredTickError::BodyShape {
+            vessels: body.len(),
+        });
+    }
+    if engines.len() != burns.len() {
+        return Err(PoweredTickError::OutputShape {
+            engines: engines.len(),
+            burns: burns.len(),
+        });
+    }
+    if !mass.is_finite() || *mass <= 0.0 {
+        return Err(PoweredTickError::InvalidMass);
+    }
     for (index, engine) in engines.iter().enumerate() {
-        assert!(
-            !engines[..index].iter().any(|other| other.id == engine.id),
-            "duplicate engine"
-        );
-        assert!(engine.throttle.is_finite() && (0.0..=1.0).contains(&engine.throttle));
-        assert!(finite(&engine.direction));
+        if engines[..index].iter().any(|other| other.id == engine.id) {
+            return Err(PoweredTickError::DuplicateEngine { index });
+        }
+        if !engine.throttle.is_finite() || !(0.0..=1.0).contains(&engine.throttle) {
+            return Err(PoweredTickError::InvalidThrottle { index });
+        }
+        if !finite(&engine.direction) {
+            return Err(PoweredTickError::InvalidDirection { index });
+        }
         let norm2 = engine.direction.iter().map(|x| x * x).sum::<f64>();
-        assert!(
-            (norm2 - 1.0).abs() < 1e-10,
-            "thrust direction must be a unit vector"
-        );
-        let owner = propulsion.owner(engine.id).expect("invalid engine");
-        assert_eq!(
-            store.owner(owner),
-            Ok(vessel),
-            "engine belongs to another vessel"
-        );
+        if !norm2.is_finite() || (norm2 - 1.0).abs() >= 1e-10 {
+            return Err(PoweredTickError::InvalidDirection { index });
+        }
+        let Some(owner) = propulsion.owner(engine.id) else {
+            return Err(PoweredTickError::InvalidEngine { index });
+        };
+        if store.owner(owner) != Ok(vessel) {
+            return Err(PoweredTickError::EngineOwnership { index });
+        }
     }
     let state = body.state(0);
     if let Some(ref h) = hold {
-        assert!(finite(&h.target) && h.target.iter().any(|x| *x != 0.0));
-        assert!(h.limits.iter().all(|x| x.is_finite() && *x >= 0.0));
+        if !finite(&h.target) || !h.target.iter().any(|x| *x != 0.0) {
+            return Err(PoweredTickError::InvalidHoldTarget);
+        }
+        if !h.limits.iter().all(|x| x.is_finite() && *x >= 0.0) {
+            return Err(PoweredTickError::InvalidHoldLimits);
+        }
     }
     if let Some(ref r) = rcs {
-        assert_eq!(store.owner(r.requester), Ok(vessel));
-        assert!(r.density.is_finite() && r.density > 0.0);
-        assert!(r.mass_per_impulse.is_finite() && r.mass_per_impulse > 0.0);
-        assert_eq!(r.nozzles.len(), r.commands.len());
-        for n in r.nozzles {
-            assert!(
-                finite(&n.position)
-                    && finite(&n.direction)
-                    && n.direction.iter().any(|x| *x != 0.0)
-                    && n.max_force.is_finite()
-                    && n.max_force >= 0.0
-            );
+        if store.owner(r.requester) != Ok(vessel) {
+            return Err(PoweredTickError::InvalidRcsRequester);
+        }
+        if !r.density.is_finite()
+            || r.density <= 0.0
+            || !r.mass_per_impulse.is_finite()
+            || r.mass_per_impulse <= 0.0
+        {
+            return Err(PoweredTickError::InvalidRcsParameters);
+        }
+        if r.nozzles.len() != r.commands.len() {
+            return Err(PoweredTickError::RcsShape {
+                nozzles: r.nozzles.len(),
+                commands: r.commands.len(),
+            });
+        }
+        for (index, n) in r.nozzles.iter().enumerate() {
+            if !finite(&n.position)
+                || !finite(&n.direction)
+                || !n.direction.iter().any(|x| *x != 0.0)
+                || !n.max_force.is_finite()
+                || n.max_force < 0.0
+            {
+                return Err(PoweredTickError::InvalidNozzle { index });
+            }
         }
     }
     let initial_mass = *mass;
@@ -526,7 +578,27 @@ pub fn powered_tick_multiple(
             }],
         )
         .expect("validated powered tick input must integrate");
-    wrench
+    Ok(wrench)
+}
+
+/// Fallible powered tick with a compatibility name retained for existing callers.
+#[allow(clippy::too_many_arguments)]
+pub fn powered_tick_multiple(
+    integrator: &FlightIntegrator,
+    body: &mut Vessels,
+    vessel: crate::vessel::VesselId,
+    store: &crate::vessel::VesselStore,
+    resources: &mut crate::resources::RoutedResources,
+    propulsion: &crate::propulsion::Propulsion,
+    engines: &[PoweredEngine],
+    burns: &mut [crate::propulsion::BurnResult],
+    mass: &mut f64,
+    hold: Option<WheelHold<'_>>,
+    rcs: Option<RcsActuation<'_>>,
+) -> Result<crate::autopilot::Wrench, PoweredTickError> {
+    try_powered_tick_multiple(
+        integrator, body, vessel, store, resources, propulsion, engines, burns, mass, hold, rcs,
+    )
 }
 
 #[cfg(test)]
@@ -615,7 +687,8 @@ mod tests {
             engine,
             &mut mass,
             None,
-        );
+        )
+        .unwrap();
         near(first.thrust, 1.0, 1e-12);
         near(mass, 2.5, 1e-12);
         // Rocket equation: dv = ve * ln(m0/m1) = 1 * ln(3.5/2.5).
@@ -631,7 +704,8 @@ mod tests {
             engine,
             &mut mass,
             None,
-        );
+        )
+        .unwrap();
         near(second.thrust, 0.5, 1e-12);
         near(mass, 2.0, 1e-12);
         let third = powered_tick(
@@ -644,7 +718,8 @@ mod tests {
             engine,
             &mut mass,
             None,
-        );
+        )
+        .unwrap();
         near(third.thrust, 0.0, 1e-12);
         near(resources.get(root, 1).unwrap().amount, 0.0, 1e-12);
         near(mass, 2.0, 1e-12);
@@ -730,7 +805,8 @@ mod tests {
                 nozzles: &nozzles,
                 commands: &mut commands,
             }),
-        );
+        )
+        .unwrap();
         near(wrench.force[1], 0.5, 1e-12);
         near(wrench.torque[2], 0.5, 1e-12);
         near(commands[0], 0.25, 1e-12);
@@ -810,7 +886,8 @@ mod tests {
             &mut mass,
             None,
             None,
-        );
+        )
+        .unwrap();
         near(burns[0].thrust, 1.0, 1e-12);
         near(burns[1].thrust, 0.5, 1e-12);
         near(mass, 2.0, 1e-12);
@@ -838,7 +915,10 @@ mod tests {
                 None,
             )
         }));
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap(),
+            Err(PoweredTickError::DuplicateEngine { index: 1 })
+        );
         near(mass, 2.0, 1e-12);
         assert_eq!(body.state(0).position, before.position);
         assert_eq!(outputs, [BurnResult::default(); 2]);

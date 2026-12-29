@@ -2,6 +2,7 @@
 
 use crate::overlay::{Overlay, OverlayRect};
 use crate::scene::{Scene, Vertex};
+use crate::timings::{Metric, RenderTimings};
 use ash::{Entry, vk};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{
@@ -16,6 +17,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use winit::window::Window;
 
@@ -375,6 +377,7 @@ pub struct WindowDevice {
     frame_sync: [FrameSync; FRAMES_IN_FLIGHT],
     /// Index of the frame slot used for the next acquire/submit.
     frame_slot: usize,
+    timings: RenderTimings,
     needs_resize: bool,
     unusable: bool,
 }
@@ -500,6 +503,7 @@ impl WindowDevice {
                 fence: vk::Fence::null(),
             }),
             frame_slot: 0,
+            timings: RenderTimings::from_env(),
             needs_resize: true,
             unusable: false,
         };
@@ -575,7 +579,7 @@ impl WindowDevice {
             return Err(WindowError::SurfaceUnavailable);
         }
         let gpu = unsafe {
-            Scene::new(
+            Scene::new_timed(
                 &self.device,
                 Arc::clone(self.allocator.as_ref().unwrap()),
                 self.queue,
@@ -586,6 +590,7 @@ impl WindowDevice {
                 width,
                 height,
                 rgba,
+                Some(&mut self.timings),
             )
         }
         .map_err(WindowError::Scene)?;
@@ -604,7 +609,13 @@ impl WindowDevice {
         release_batch(&mut self.scenes, handles, || {
             // Uploads are synchronous. Only submitted frames can still use these scenes.
             let fences = self.frame_sync.each_ref().map(|slot| slot.fence);
-            unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) }?;
+            let started = self.timings.enabled().then(Instant::now);
+            let wait_result = unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) };
+            if let Some(started) = started {
+                self.timings
+                    .record(Metric::RetirementWait, started.elapsed());
+            }
+            wait_result?;
             Ok(())
         })
     }
@@ -625,9 +636,23 @@ impl WindowDevice {
             .scenes
             .get_mut(&handle)
             .ok_or(WindowError::InvalidScene)?;
-        unsafe { scene.update_texture(self.queue, self.queue_family_index, width, height, rgba) }
-            .map_err(WindowError::Scene)
+        unsafe {
+            scene.update_texture_timed(
+                self.queue,
+                self.queue_family_index,
+                width,
+                height,
+                rgba,
+                Some(&mut self.timings),
+            )
+        }
+        .map_err(WindowError::Scene)
     }
+    /// Returns a snapshot report of opt-in CPU wall-clock renderer timings.
+    pub fn timing_report(&self) -> Option<String> {
+        self.timings.enabled().then(|| self.timings.report())
+    }
+
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
     }
@@ -763,7 +788,12 @@ impl WindowDevice {
         if self.swapchain != vk::SwapchainKHR::null() {
             // Frame fences cover drawing, not presentation's waits on render_finished.
             // Both operations use this queue. Drain it before retiring the old swapchain.
-            unsafe { self.device.queue_wait_idle(self.queue) }?;
+            let started = self.timings.enabled().then(Instant::now);
+            let wait_result = unsafe { self.device.queue_wait_idle(self.queue) };
+            if let Some(started) = started {
+                self.timings.record(Metric::ResizeWait, started.elapsed());
+            }
+            wait_result?;
             self.destroy_swapchain();
             self.frame_slot = 0;
         }
@@ -1012,6 +1042,23 @@ impl WindowDevice {
         overlay: &[OverlayRect],
         images: &[crate::overlay::OverlayImage],
     ) -> Result<FrameStatus, WindowError> {
+        let started = self.timings.enabled().then(Instant::now);
+        let result = self.present_cameras_with_ui_inner(color, cameras, overlay, images);
+        if let Some(started) = started {
+            self.timings
+                .record(Metric::RenderAttempt, started.elapsed());
+            self.timings.frame(&result);
+        }
+        result
+    }
+
+    fn present_cameras_with_ui_inner(
+        &mut self,
+        color: [f32; 4],
+        cameras: &[CameraDraws<'_>],
+        overlay: &[OverlayRect],
+        images: &[crate::overlay::OverlayImage],
+    ) -> Result<FrameStatus, WindowError> {
         if self.unusable {
             return Err(WindowError::Unusable);
         }
@@ -1068,13 +1115,23 @@ impl WindowDevice {
             // Wait for the previous frame that used this slot to finish, so
             // its fence and image_available semaphore are idle again.
             let sync = &self.frame_sync[self.frame_slot];
-            self.device.wait_for_fences(&[sync.fence], true, u64::MAX)?;
-            let (index, suboptimal) = match self.swapchain_loader.acquire_next_image(
+            let started = self.timings.enabled().then(Instant::now);
+            let wait_result = self.device.wait_for_fences(&[sync.fence], true, u64::MAX);
+            if let Some(started) = started {
+                self.timings.record(Metric::FrameFence, started.elapsed());
+            }
+            wait_result?;
+            let started = self.timings.enabled().then(Instant::now);
+            let acquire_result = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
                 sync.image_available,
                 vk::Fence::null(),
-            ) {
+            );
+            if let Some(started) = started {
+                self.timings.record(Metric::ImageAcquire, started.elapsed());
+            }
+            let (index, suboptimal) = match acquire_result {
                 Ok(v) => v,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_resize = true;
@@ -1219,8 +1276,12 @@ impl WindowDevice {
                 .command_buffers(&commands)
                 .signal_semaphores(&signals);
             self.device.reset_fences(&[sync.fence])?;
-            self.device
-                .queue_submit(self.queue, &[submit], sync.fence)?;
+            let started = self.timings.enabled().then(Instant::now);
+            let submit_result = self.device.queue_submit(self.queue, &[submit], sync.fence);
+            if let Some(started) = started {
+                self.timings.record(Metric::Submit, started.elapsed());
+            }
+            submit_result?;
             // Rotate the slot so the next frame waits on the other in-flight
             // fence before reusing its acquire semaphore.
             self.frame_slot = (self.frame_slot + 1) % FRAMES_IN_FLIGHT;
@@ -1230,7 +1291,12 @@ impl WindowDevice {
                 .wait_semaphores(&signals)
                 .swapchains(&chains)
                 .image_indices(&indices);
-            match self.swapchain_loader.queue_present(self.queue, &present) {
+            let started = self.timings.enabled().then(Instant::now);
+            let present_result = self.swapchain_loader.queue_present(self.queue, &present);
+            if let Some(started) = started {
+                self.timings.record(Metric::Present, started.elapsed());
+            }
+            match present_result {
                 Ok(present_suboptimal) => {
                     self.needs_resize = suboptimal || present_suboptimal;
                     Ok(FrameStatus::Presented)
@@ -1247,7 +1313,15 @@ impl WindowDevice {
 impl Drop for WindowDevice {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            let started = self.timings.enabled().then(Instant::now);
+            let wait_result = self.device.device_wait_idle();
+            if let Some(started) = started {
+                self.timings.record(Metric::TeardownWait, started.elapsed());
+                if let Some(report) = self.timing_report() {
+                    eprintln!("{report}");
+                }
+            }
+            let _ = wait_result;
             self.destroy_swapchain();
             self.scenes.clear();
             self.destroy_render_pass();

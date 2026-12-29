@@ -15,3 +15,7 @@ rustydotnet = { path = "../rustydotnet" }
 winit = "0.30"
 yaml-rust2 = "0.13"
 fontdue = "0.9"
+
+[[test]]
+name = "tracking_station_audit"
+path = "tests/tracking_station_audit.rs"

@@ -4,13 +4,13 @@ Current status based on the KSP Technical Audit Report, Parts 2 and 3. This is t
 
 ## Part 2 status
 
-- **P-01 — Partially addressed.** Removed fixed developer paths from install and asset lookup. `KSP_DIR` is used for the KSP export; Steam assembly discovery uses an explicit `STEAM_DIR` or the Windows registry. `app_root()` call sites were updated. The workspace checks pass with the configured local export. Acceptance still needs a synthetic-root test and verification with an alternate install layout.
-- **P-02 — Partially addressed.** Original-scene integration tests and the `LoadingScreen.Awake`/TMP diagnostic probes that require `Assembly-CSharp.dll` are marked `#[ignore]` with an external-input reason and fail with a clear message if explicitly run without KSP data. `tracking_station_audit.rs` contains a similar test but is not wired to a Cargo target, so it is not counted or verified. Cargo reports ignored tests distinctly; a separate documented external-input profile and exact source revision reporting remain open.
-- **Q-01 — Partially addressed.** `Vessels::add` returns `Result<usize, VesselError>` and validates state before mutation. `FlightIntegrator::new` and `tick` return `FlightError`; `tick` validates count, state, gravity position and inputs before changing any vessel. Tests cover invalid configuration, invalid tick input, singular gravity, capacity, non-finite state, invalid quaternions and unchanged state. Remaining panicking boundaries include powered tick inputs and other APIs receiving imported or player-created state; duplicate identity and full session-level recovery are still open.
+- **P-01 — Partially addressed.** Install lookup now has synthetic coverage for KSP priority, three export layouts, Steam fallback, Steam-only `app_root()`, and missing assemblies. Workspace checks pass. Verification against an alternate real install layout remains open.
+- **P-02 — Partially addressed.** External-input probes are explicitly ignored and a Cargo-wired Tracking Station audit plus `scripts/test_external_inputs.ps1` profile covers 15 probes across client, launcher, and assets. The runner validates configured inputs and records Git/worktree and content-based KSP input identities with paths redacted by default. Three non-ignored silent-return tests remain listed as uncovered; the external profile has not been run against KSP data in this pass.
+- **Q-01 — Partially addressed.** `Vessels::add` and `FlightIntegrator` return typed errors and validate before mutation. Powered-tick APIs return `Result` for explicit preflight errors; tests cover unchanged body, resources, mass, burn outputs, controller history and RCS commands across invalid inputs. Runtime arithmetic, routing, and integration failures after a burn starts can still leave state partially updated; powered ticks are not fully transactional. Other APIs receiving imported or player-created state, duplicate identity, and full session-level recovery remain open.
 - **D-01 — Addressed locally.** This file restores the status document referenced by `AGENTS.md`. It is intentionally force-added despite the repository ignore rule for `TODO.md`.
 - **A-01/A-02 — Open.** Connect `ksp_core` to a persistent client session and implement one craft route through editor, launch, flight, save, and Tracking Station.
-- **Q-02 — Open.** The existing staged-orbit test is an idealized scripted numerical regression, not player-controlled flight.
-- **Q-03 — Open.** Measure queue/device waits and establish a render-frame budget.
+- **Q-02 — Partially addressed.** `FlightReplay` provides bounded fixed-step input replay, ordered one-shot stage events, and tests for frame partitioning, catch-up caps and invalid input. This compares emitted inputs, not downstream vessel state, and does not establish player-controlled flight, pad/contact, atmosphere, client integration, or physical separation.
+- **Q-03 — Partially addressed.** Opt-in bounded CPU timings now cover fence/acquire/submit/present calls, public render outcomes, upload, resize, retirement and teardown waits. No real-GPU run or frame-budget measurement has been performed; submit/present values are CPU call latency, not GPU execution time.
 
 ## Part 3 tooling status
 
@@ -23,4 +23,4 @@ Date: 2026-12-29. `KSP_DIR` was set to the local KSP export root.
 
 - `cargo check --workspace` — passed.
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
-- `cargo test --workspace` — passed; output included 4 ignored external-input probes in the relevant target. This run predates the last documentation-only TODO status update.
+- `cargo test --workspace` — passed; output included ignored external-input probes. These probes were not run against KSP data.

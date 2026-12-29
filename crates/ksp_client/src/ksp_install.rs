@@ -22,36 +22,49 @@ pub fn assets_root() -> Result<PathBuf, String> {
     Ok(ksp_dir()?.join("Assets"))
 }
 
-/// Resolves the `Assembly-CSharp.dll` to bind scenes against. Uses `KSP_DIR`
-/// first; if `KSP_DIR/Managed` contains the assembly that is preferred.
-/// Falls back to the Steam install path resolved via `STEAM_DIR` or a
-/// platform-standard discovery, but only when the KSP_DIR path was unavailable
-/// AND a Steam install exists at the discovered location.
-/// Returns an error only when neither provides the assembly.
-pub fn managed_assembly() -> Result<PathBuf, String> {
-    let ksp = ksp_dir().ok();
-    let candidates = ksp
-        .iter()
-        .flat_map(|root| {
-            [
-                root.join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
-                root.join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
-                root.join("Managed/Assembly-CSharp.dll"),
-            ]
-        })
-        .chain(find_steam_assembly())
+fn ksp_assembly_candidates(root: &Path) -> [PathBuf; 3] {
+    [
+        root.join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
+        root.join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
+        root.join("Managed/Assembly-CSharp.dll"),
+    ]
+}
+
+fn steam_assembly(steam_root: &Path) -> PathBuf {
+    steam_root
+        .join("steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll")
+}
+
+fn first_existing_assembly(
+    ksp_root: Option<&Path>,
+    steam_dll: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let candidates = ksp_root
+        .into_iter()
+        .flat_map(ksp_assembly_candidates)
+        .chain(steam_dll)
         .collect::<Vec<_>>();
 
-    for path in &candidates {
-        if path.is_file() {
-            return Ok(path.clone());
-        }
-    }
-    Err(format!(
-        "Assembly-CSharp.dll not found (tried {} locations). \
-         Set KSP_DIR to the root of the KSP export.",
-        candidates.len()
-    ))
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Assembly-CSharp.dll not found (tried {} locations). \
+                 Set KSP_DIR to the root of the KSP export.",
+                candidates.len()
+            )
+        })
+}
+
+/// Resolves the `Assembly-CSharp.dll` to bind scenes against. Uses `KSP_DIR`
+/// first, then the Steam install path resolved via `STEAM_DIR` or platform
+/// discovery.
+pub fn managed_assembly() -> Result<PathBuf, String> {
+    let ksp = ksp_dir().ok();
+    let steam = find_steam_assembly();
+    first_existing_assembly(ksp.as_deref(), steam)
 }
 
 /// Attempt to locate a Steam install of KSP via `STEAM_DIR` or standard
@@ -62,8 +75,7 @@ fn find_steam_assembly() -> Option<PathBuf> {
         .ok()
         .or_else(discover_steam_prefix)?;
 
-    let dll = steam_root
-        .join("steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll");
+    let dll = steam_assembly(&steam_root);
     if dll.is_file() { Some(dll) } else { None }
 }
 
@@ -96,18 +108,126 @@ fn discover_steam_prefix() -> Option<PathBuf> {
 /// The application root path reported to `KSPUtil.ApplicationRootPath`.
 /// Returns the path from which the managed assembly was loaded.
 pub fn app_root() -> Result<String, String> {
-    let ksp = ksp_dir()?;
-    let candidates = [
-        ksp.join("AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll"),
-        ksp.join("KSP_x64_Data/Managed/Assembly-CSharp.dll"),
-        ksp.join("Managed/Assembly-CSharp.dll"),
-    ];
-    if candidates.iter().any(|p| p.is_file()) {
+    let ksp = ksp_dir().ok();
+    app_root_from_paths(ksp.as_deref(), find_steam_assembly())
+}
+
+fn app_root_from_paths(ksp: Option<&Path>, steam_dll: Option<PathBuf>) -> Result<String, String> {
+    if let Some(ksp) = ksp.filter(|root| ksp_assembly_candidates(root).iter().any(|p| p.is_file()))
+    {
         Ok(ksp.to_string_lossy().into_owned())
     } else {
-        find_steam_assembly()
-            .and_then(|p| p.ancestors().nth(5).map(|p| p.to_path_buf()))
+        steam_dll
+            .and_then(|p| p.ancestors().nth(3).map(Path::to_path_buf))
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| "No KSP install found; set KSP_DIR".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("ksp-install-tests-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn assembly(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ksp_root_assembly_has_priority_over_steam() {
+        let ksp = TempRoot::new();
+        let steam = TempRoot::new();
+        let expected = ksp.assembly("Managed/Assembly-CSharp.dll");
+        steam.assembly(
+            "steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        );
+
+        let resolved =
+            first_existing_assembly(Some(&ksp.0), Some(steam_assembly(&steam.0))).unwrap();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn resolves_each_supported_ksp_layout() {
+        for layout in [
+            "AuxiliaryFiles/GameAssemblies/Assembly-CSharp.dll",
+            "KSP_x64_Data/Managed/Assembly-CSharp.dll",
+            "Managed/Assembly-CSharp.dll",
+        ] {
+            let ksp = TempRoot::new();
+            let expected = ksp.assembly(layout);
+            assert_eq!(
+                first_existing_assembly(Some(&ksp.0), None).unwrap(),
+                expected
+            );
+            assert_eq!(
+                app_root_from_paths(Some(&ksp.0), None).unwrap(),
+                ksp.0.to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_steam_layout_when_ksp_layout_is_absent() {
+        let ksp = TempRoot::new();
+        let steam = TempRoot::new();
+        let expected = steam.assembly(
+            "steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        );
+
+        assert_eq!(
+            first_existing_assembly(Some(&ksp.0), Some(expected.clone())).unwrap(),
+            expected
+        );
+        assert_eq!(
+            app_root_from_paths(Some(&ksp.0), Some(expected.clone())).unwrap(),
+            expected.ancestors().nth(3).unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn resolves_steam_app_root_without_ksp_dir() {
+        let steam = TempRoot::new();
+        let assembly = steam.assembly(
+            "steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll",
+        );
+
+        assert_eq!(
+            app_root_from_paths(None, Some(assembly.clone())).unwrap(),
+            assembly.ancestors().nth(3).unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn missing_assembly_error_reports_candidates_and_configuration() {
+        let ksp = TempRoot::new();
+        let error = first_existing_assembly(Some(&ksp.0), None).unwrap_err();
+        assert!(error.contains("Assembly-CSharp.dll not found"));
+        assert!(error.contains("tried 3 locations"));
+        assert!(error.contains("Set KSP_DIR"));
     }
 }

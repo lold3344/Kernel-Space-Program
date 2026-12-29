@@ -3,19 +3,16 @@ use std::collections::{HashMap, HashSet};
 use ksp_assets::{install_root, unity};
 
 #[test]
+#[ignore = "external input: original KSP loading scene (KSP_DIR) required"]
 fn original_loading_scene_rect_transform_children_match_father_links() {
-    let Some(root) = install_root() else {
-        eprintln!("Original KSP installation unavailable; serialized UI invariant test skipped");
-        return;
-    };
+    let root =
+        install_root().expect("KSP_DIR must point to an original KSP installation for this test");
     let path = root.join("Assets/_Scenes/ksploading.unity");
-    if !path.is_file() {
-        eprintln!(
-            "Original loading scene unavailable at {}; test skipped",
-            path.display()
-        );
-        return;
-    }
+    assert!(
+        path.is_file(),
+        "original loading scene is required at {}; check KSP_DIR",
+        path.display()
+    );
 
     let text = std::fs::read_to_string(&path).expect("read original loading scene");
     let scene = unity::parse(&text)

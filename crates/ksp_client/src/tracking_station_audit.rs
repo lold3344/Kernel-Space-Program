@@ -1,12 +1,12 @@
 //! Read-only inventory of the original Tracking Station scene and its spawner prefab links.
 
 use ksp_assets::{
-    install_root,
     SceneAssets,
     guid::GuidIndex,
+    install_root,
     unity::{Document, Scene},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const TRACKING_STATION_SCENE: &str = "trackingStation.unity";
 pub const TRACKING_STATION_SPAWNER: &str = "TrackingStationSpawner";
@@ -82,7 +82,7 @@ pub fn load_tracking_station_audit(
     })
 }
 
-fn find_spawner<'a>(scene: &'a Scene) -> Result<&'a Document, String> {
+fn find_spawner(scene: &Scene) -> Result<&Document, String> {
     let mut matches = scene.documents().iter().filter(|document| {
         document.class_id == 1
             && document.data["GameObject"]["m_Name"].as_str() == Some(TRACKING_STATION_SPAWNER)
@@ -158,8 +158,8 @@ mod tests {
             .expect("external KSP input unavailable: set KSP_DIR to the KSP export root")
             .join("Assets");
         let scene_path = root.join("_Scenes").join(TRACKING_STATION_SCENE);
-        let first = load_tracking_station_audit(&scene_path, root).unwrap();
-        let second = load_tracking_station_audit(&scene_path, root).unwrap();
+        let first = load_tracking_station_audit(&scene_path, &root).unwrap();
+        let second = load_tracking_station_audit(&scene_path, &root).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.scene_path, scene_path);
         assert_eq!(first.missing_prefab_guids, Vec::<String>::new());

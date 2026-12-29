@@ -7,11 +7,10 @@ use tracking_station::{
 };
 
 #[test]
+#[ignore = "external input: original KSP installation (KSP_DIR) required"]
 fn original_station_combines_scene_and_spawned_ui_with_local_camera_links() {
-    let Some(root) = ksp_assets::install_root() else {
-        eprintln!("Original KSP assets unavailable; test skipped");
-        return;
-    };
+    let root = ksp_assets::install_root()
+        .expect("KSP_DIR must point to an original KSP installation for this test");
     let assets_root = root.join("Assets");
     let text = std::fs::read_to_string(assets_root.join("_Scenes/trackingStation.unity")).unwrap();
     let scene = unity::Scene::from_documents(unity::parse(&text).unwrap()).unwrap();
@@ -67,11 +66,10 @@ fn original_station_combines_scene_and_spawned_ui_with_local_camera_links() {
 }
 
 #[test]
+#[ignore = "external input: original KSP installation (KSP_DIR) required"]
 fn original_tracking_station_runtime_exposes_render_assets_and_return_route() {
-    let Some(root) = ksp_assets::install_root() else {
-        eprintln!("Original KSP assets unavailable; test skipped");
-        return;
-    };
+    let root = ksp_assets::install_root()
+        .expect("KSP_DIR must point to an original KSP installation for this test");
     let root = root.join("Assets");
     let scene_path = root.join("_Scenes/trackingStation.unity");
     let mut runtime = TrackingStationRuntime::load(&scene_path, root)
