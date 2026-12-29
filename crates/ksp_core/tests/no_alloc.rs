@@ -80,13 +80,15 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
 #[test]
 fn preallocated_operations_do_not_allocate() {
     let mut bodies = Vessels::with_capacity(1);
-    bodies.add(VesselState {
-        position: [10.0, 0.0, 0.0],
-        velocity: [0.0, 1.0, 0.0],
-        orientation: [1.0, 0.0, 0.0, 0.0],
-        angular_velocity: [0.0, 0.0, 0.1],
-        inertia: [1.0; 3],
-    }).unwrap();
+    bodies
+        .add(VesselState {
+            position: [10.0, 0.0, 0.0],
+            velocity: [0.0, 1.0, 0.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            angular_velocity: [0.0, 0.0, 0.1],
+            inertia: [1.0; 3],
+        })
+        .unwrap();
     let integrator = FlightIntegrator::new(0.01, 1.0);
     let inputs = [TickInput {
         force: [1.0, 0.0, 0.0],

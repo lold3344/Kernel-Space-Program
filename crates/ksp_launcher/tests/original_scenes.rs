@@ -1,4 +1,4 @@
-use ksp_assets::{install_root, SceneAssets, guid::GuidIndex};
+use ksp_assets::{SceneAssets, guid::GuidIndex, install_root};
 use ksp_launcher::scene_cache::{CacheStatus, SceneCache};
 
 #[test]

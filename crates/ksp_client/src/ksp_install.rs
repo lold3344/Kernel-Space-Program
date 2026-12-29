@@ -8,14 +8,12 @@ use std::path::{Path, PathBuf};
 /// Resolves the KSP installation root from `KSP_DIR`, or returns an error
 /// with a clear diagnostic when that variable is absent.
 pub fn ksp_dir() -> Result<PathBuf, String> {
-    std::env::var("KSP_DIR")
-        .map(PathBuf::from)
-        .map_err(|_| {
-            "KSP_DIR environment variable is not set. \
+    std::env::var("KSP_DIR").map(PathBuf::from).map_err(|_| {
+        "KSP_DIR environment variable is not set. \
              Point it at the root of the Kerbal Space Program export \
              (the directory that contains the Assets folder)."
-                .to_string()
-        })
+            .to_string()
+    })
 }
 
 /// The Assets folder of the resolved KSP export.
@@ -64,12 +62,9 @@ fn find_steam_assembly() -> Option<PathBuf> {
         .ok()
         .or_else(discover_steam_prefix)?;
 
-    let dll = steam_root.join("steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll");
-    if dll.is_file() {
-        Some(dll)
-    } else {
-        None
-    }
+    let dll = steam_root
+        .join("steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll");
+    if dll.is_file() { Some(dll) } else { None }
 }
 
 /// Discover the Steam install prefix on Windows via the registry.
