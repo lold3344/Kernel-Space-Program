@@ -68,7 +68,7 @@ fn run_launch(dt: f64, steps_per_second: usize) -> (VesselState, f64, f64) {
         inertia: [1.0; 3],
     })
     .unwrap();
-    let integrator = FlightIntegrator::new(dt, MU);
+    let integrator = FlightIntegrator::new(dt, MU).unwrap();
     // Dry masses: upper 2, lower 1. Fuel density is one.
     let mut mass = 4.2;
     let mut consumed_first = 0.0;

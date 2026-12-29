@@ -156,6 +156,16 @@ fn angular_acceleration(w: [f64; 3], inertia: [f64; 3], torque: [f64; 3]) -> [f6
 /// Fixed timestep integrator. Translation uses velocity Verlet; rotation uses
 /// explicit midpoint for Euler's rigid-body equation and a body-frame quaternion
 /// exponential at midpoint angular velocity. Inputs are held constant per tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlightError {
+    InvalidTimestep,
+    InvalidGravityParameter,
+    InputCountMismatch { vessels: usize, inputs: usize },
+    InvalidTickInput { index: usize },
+    InvalidVesselState { index: usize },
+    SingularGravityPosition { index: usize },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FlightIntegrator {
     dt: f64,
@@ -163,27 +173,44 @@ pub struct FlightIntegrator {
 }
 
 impl FlightIntegrator {
-    pub fn new(dt: f64, mu: f64) -> Self {
-        assert!(dt.is_finite() && dt > 0.0 && mu.is_finite() && mu >= 0.0);
-        Self { dt, mu }
+    pub fn new(dt: f64, mu: f64) -> Result<Self, FlightError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FlightError::InvalidTimestep);
+        }
+        if !mu.is_finite() || mu < 0.0 {
+            return Err(FlightError::InvalidGravityParameter);
+        }
+        Ok(Self { dt, mu })
     }
 
     pub fn timestep(&self) -> f64 {
         self.dt
     }
 
-    /// Advances every vessel once without allocation. Inputs must match vessel
-    /// order and length; invalid inputs panic. Gravity is singular at the origin
-    /// when `mu` is positive.
-    pub fn tick(&self, vessels: &mut Vessels, inputs: &[TickInput]) {
-        assert_eq!(vessels.len(), inputs.len());
-        for input in inputs {
-            assert!(
-                input.mass.is_finite()
-                    && input.mass > 0.0
-                    && finite(&input.force)
-                    && finite(&input.torque)
-            );
+    /// Advances every vessel once without allocation. Validates all inputs and
+    /// gravity positions before mutating any vessel state.
+    pub fn tick(&self, vessels: &mut Vessels, inputs: &[TickInput]) -> Result<(), FlightError> {
+        if vessels.len() != inputs.len() {
+            return Err(FlightError::InputCountMismatch {
+                vessels: vessels.len(),
+                inputs: inputs.len(),
+            });
+        }
+        for (index, input) in inputs.iter().enumerate() {
+            if !input.mass.is_finite()
+                || input.mass <= 0.0
+                || !finite(&input.force)
+                || !finite(&input.torque)
+            {
+                return Err(FlightError::InvalidTickInput { index });
+            }
+            let state = vessels.state(index);
+            if !finite(&state.position) {
+                return Err(FlightError::InvalidVesselState { index });
+            }
+            if self.mu > 0.0 && state.position.iter().map(|x| x * x).sum::<f64>() <= 0.0 {
+                return Err(FlightError::SingularGravityPosition { index });
+            }
         }
         let dt = self.dt;
         for (i, input) in inputs.iter().enumerate() {
@@ -222,6 +249,7 @@ impl FlightIntegrator {
                 vessels.orientation[axis][i] = value;
             }
         }
+        Ok(())
     }
 }
 
@@ -488,14 +516,16 @@ pub fn powered_tick_multiple(
     // Apply the engine Δv directly, then integrate only RCS/gravity forces so
     // the rocket-equation impulse is not double-counted.
     body.apply_delta_v(0, engine_delta_v);
-    integrator.tick(
-        body,
-        &[TickInput {
-            force: rcs_world,
-            torque: std::array::from_fn(|i| wheel[i] + wrench.torque[i]),
-            mass: initial_mass,
-        }],
-    );
+    integrator
+        .tick(
+            body,
+            &[TickInput {
+                force: rcs_world,
+                torque: std::array::from_fn(|i| wheel[i] + wrench.torque[i]),
+                mass: initial_mass,
+            }],
+        )
+        .expect("validated powered tick input must integrate");
     wrench
 }
 
@@ -573,7 +603,7 @@ mod tests {
         initial.position = [10.0, 0.0, 0.0];
         initial.orientation = [0.5_f64.sqrt(), 0.0, 0.0, 0.5_f64.sqrt()];
         body.add(initial).unwrap();
-        let integrator = FlightIntegrator::new(1.0, 1.0);
+        let integrator = FlightIntegrator::new(1.0, 1.0).unwrap();
         let mut mass = 3.5;
         let first = powered_tick(
             &integrator,
@@ -674,7 +704,7 @@ mod tests {
         let mut commands = [0.0];
         let mut mass = 2.0;
         let (_, wrench) = powered_tick_with_rcs(
-            &FlightIntegrator::new(1.0, 0.0),
+            &FlightIntegrator::new(1.0, 0.0).unwrap(),
             &mut body,
             vessel,
             &store,
@@ -769,7 +799,7 @@ mod tests {
         let mut mass = 3.5;
         let mut burns = [BurnResult::default(); 2];
         powered_tick_multiple(
-            &FlightIntegrator::new(1.0, 0.0),
+            &FlightIntegrator::new(1.0, 0.0).unwrap(),
             &mut body,
             vessel,
             &store,
@@ -795,7 +825,7 @@ mod tests {
         let mut outputs = [BurnResult::default(); 2];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             powered_tick_multiple(
-                &FlightIntegrator::new(1.0, 0.0),
+                &FlightIntegrator::new(1.0, 0.0).unwrap(),
                 &mut body,
                 vessel,
                 &store,
@@ -820,9 +850,9 @@ mod tests {
         let mut s = state();
         s.velocity = [0.0, 1.0, 0.0];
         v.add(s).unwrap();
-        let sim = FlightIntegrator::new(std::f64::consts::TAU / 4096.0, 1.0);
+        let sim = FlightIntegrator::new(std::f64::consts::TAU / 4096.0, 1.0).unwrap();
         for _ in 0..4096 {
-            sim.tick(&mut v, &[input()]);
+            sim.tick(&mut v, &[input()]).unwrap();
         }
         let s = v.state(0);
         near(s.position[0], 1.0, 1e-5);
@@ -833,7 +863,7 @@ mod tests {
         let mut v = Vessels::with_capacity(2);
         v.add(state()).unwrap();
         v.add(state()).unwrap();
-        let sim = FlightIntegrator::new(0.1, 0.0);
+        let sim = FlightIntegrator::new(0.1, 0.0).unwrap();
         let inputs = [
             TickInput {
                 force: [4.0, 0.0, 0.0],
@@ -843,7 +873,7 @@ mod tests {
             input(),
         ];
         for _ in 0..10 {
-            sim.tick(&mut v, &inputs);
+            sim.tick(&mut v, &inputs).unwrap();
         }
         near(v.state(0).position[0], 2.0, 1e-12);
         near(v.state(0).velocity[0], 2.0, 1e-12);
@@ -855,13 +885,13 @@ mod tests {
         let mut s = state();
         s.inertia = [1.0, 1.0, 2.0];
         v.add(s).unwrap();
-        let sim = FlightIntegrator::new(0.01, 0.0);
+        let sim = FlightIntegrator::new(0.01, 0.0).unwrap();
         let t = TickInput {
             torque: [0.0, 0.0, 2.0],
             ..input()
         };
         for _ in 0..100 {
-            sim.tick(&mut v, &[t]);
+            sim.tick(&mut v, &[t]).unwrap();
         }
         let s = v.state(0);
         near(s.angular_velocity[2], 1.0, 1e-12);
@@ -869,6 +899,77 @@ mod tests {
         near(s.orientation[3], 0.25_f64.sin(), 1e-12);
         near(s.orientation.iter().map(|x| x * x).sum(), 1.0, 1e-12);
     }
+    #[test]
+    fn constructor_returns_typed_errors_for_invalid_configuration() {
+        assert_eq!(
+            FlightIntegrator::new(0.0, 1.0).unwrap_err(),
+            FlightError::InvalidTimestep
+        );
+        assert_eq!(
+            FlightIntegrator::new(f64::NAN, 1.0).unwrap_err(),
+            FlightError::InvalidTimestep
+        );
+        assert_eq!(
+            FlightIntegrator::new(1.0, -1.0).unwrap_err(),
+            FlightError::InvalidGravityParameter
+        );
+        assert_eq!(
+            FlightIntegrator::new(1.0, f64::INFINITY).unwrap_err(),
+            FlightError::InvalidGravityParameter
+        );
+    }
+
+    #[test]
+    fn tick_rejects_bad_input_before_mutating_any_vessel() {
+        let mut vessels = Vessels::with_capacity(2);
+        vessels.add(state()).unwrap();
+        let second = VesselState {
+            position: [2.0, 0.0, 0.0],
+            ..state()
+        };
+        vessels.add(second).unwrap();
+        let before = [vessels.state(0), vessels.state(1)];
+        let sim = FlightIntegrator::new(0.1, 0.0).unwrap();
+        let bad = [
+            input(),
+            TickInput {
+                mass: -1.0,
+                ..input()
+            },
+        ];
+        assert_eq!(
+            sim.tick(&mut vessels, &bad),
+            Err(FlightError::InvalidTickInput { index: 1 })
+        );
+        assert_eq!(vessels.state(0).position, before[0].position);
+        assert_eq!(vessels.state(0).velocity, before[0].velocity);
+        assert_eq!(vessels.state(1).position, before[1].position);
+        assert_eq!(vessels.state(1).velocity, before[1].velocity);
+        assert_eq!(
+            sim.tick(&mut vessels, &[input()]),
+            Err(FlightError::InputCountMismatch {
+                vessels: 2,
+                inputs: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn gravity_singularity_returns_error_without_mutation() {
+        let mut vessels = Vessels::with_capacity(1);
+        let mut origin = state();
+        origin.position = [0.0; 3];
+        vessels.add(origin).unwrap();
+        let before = vessels.state(0);
+        let sim = FlightIntegrator::new(0.1, 1.0).unwrap();
+        assert_eq!(
+            sim.tick(&mut vessels, &[input()]),
+            Err(FlightError::SingularGravityPosition { index: 0 })
+        );
+        assert_eq!(vessels.state(0).position, before.position);
+        assert_eq!(vessels.state(0).velocity, before.velocity);
+    }
+
     #[test]
     fn rejects_nonpositive_inertia() {
         let mut v = Vessels::with_capacity(1);

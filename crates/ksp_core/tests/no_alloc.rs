@@ -89,7 +89,7 @@ fn preallocated_operations_do_not_allocate() {
             inertia: [1.0; 3],
         })
         .unwrap();
-    let integrator = FlightIntegrator::new(0.01, 1.0);
+    let integrator = FlightIntegrator::new(0.01, 1.0).unwrap();
     let inputs = [TickInput {
         force: [1.0, 0.0, 0.0],
         torque: [0.0, 0.0, 0.1],
@@ -125,7 +125,7 @@ fn preallocated_operations_do_not_allocate() {
     decouplers.insert(root, child, 0, true).unwrap();
 
     let ((fulfilled, splits), allocations) = measured(|| {
-        integrator.tick(&mut bodies, &inputs);
+        integrator.tick(&mut bodies, &inputs).unwrap();
         let fulfilled = resources.request(&vessels, root, 1, 2.0, RoutingMode::Stack);
         let splits = decouplers.activate_stage(&mut vessels, vessel, 0);
         (fulfilled, splits)
@@ -205,7 +205,7 @@ fn multi_engine_tick_with_wheel_and_rcs_does_not_allocate() {
         inertia: [1.0; 3],
     })
     .unwrap();
-    let integrator = FlightIntegrator::new(1.0, 0.0);
+    let integrator = FlightIntegrator::new(1.0, 0.0).unwrap();
     let mut mass = 5.0;
 
     let (wrench, allocations) = measured(|| {
@@ -310,7 +310,7 @@ fn powered_and_depleted_ticks_do_not_allocate() {
         inertia: [1.0; 3],
     })
     .unwrap();
-    let integrator = FlightIntegrator::new(1.0, 1.0);
+    let integrator = FlightIntegrator::new(1.0, 1.0).unwrap();
     let mut mass = 3.0;
     let mut decouplers = Decouplers::with_capacity(1);
     decouplers.insert(root, child, 0, true).unwrap();
