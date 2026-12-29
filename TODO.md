@@ -14,8 +14,8 @@ Current status based on the KSP Technical Audit Report, Parts 2 and 3. This is t
 
 ## Part 3 tooling status
 
-- `unity-to-rust-tools`, latest recorded commit `8d9aaed`: U-02/U-03/U-04/U-06 remain open pending verified agent changes and checks.
-- `RustyDotNET`, latest recorded commit `efe4da4`: D-02/D-03/D-04/D-06 remain open pending verified agent changes and checks.
+- `unity-to-rust-tools`, verified commit `0d95f1f`: U-02/U-03/U-04/U-05/U-06 audit changes are committed and checks passed. U-01 README claims were aligned with implemented CLI behavior. Python tests: 25 passed, 1 skipped because Windows directory symlink creation was unavailable. No push performed.
+- `RustyDotNET`, verified commit `b7c8f04`: D-02/D-03/D-04/D-06 audit changes are committed and checks passed, including hostile parser fixtures, allocation preflight, structured unsupported context, and pinned embedded-copy baseline. No push performed.
 
 ## Last verified workspace checks
 
@@ -23,4 +23,4 @@ Date: 2026-12-29. `KSP_DIR` was set to the local KSP export root.
 
 - `cargo check --workspace` — passed.
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
-- `cargo test --workspace` — passed; output included 1 ignored external-input test in the relevant integration target.
+- `cargo test --workspace` — passed; output included 4 ignored external-input probes in the relevant target. This run predates the last documentation-only TODO status update.
