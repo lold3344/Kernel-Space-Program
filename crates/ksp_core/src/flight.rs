@@ -916,22 +916,34 @@ mod tests {
     }
 
     #[test]
-    fn capacity_exceeded_returns_error_without_mutation() {
-        let mut v = Vessels::with_capacity(1);
-        assert!(v.add(state()).is_ok());
+    fn invalid_state_and_capacity_errors_preserve_existing_state() {
+        let mut v = Vessels::with_capacity(2);
+        let original = state();
+        assert_eq!(v.add(original).unwrap(), 0);
+        let before = v.state(0);
+
+        let mut invalid = state();
+        invalid.position[1] = f64::NAN;
+        assert!(matches!(
+            v.add(invalid),
+            Err(crate::vessel::VesselError::InvalidState(_))
+        ));
+        assert_eq!(v.state(0).position, before.position);
+        assert_eq!(v.state(0).velocity, before.velocity);
+        assert_eq!(v.state(0).orientation, before.orientation);
+        assert_eq!(v.state(0).angular_velocity, before.angular_velocity);
+        assert_eq!(v.state(0).inertia, before.inertia);
+
+        assert_eq!(v.add(state()).unwrap(), 1);
         assert_eq!(
             v.add(state()).unwrap_err(),
             crate::vessel::VesselError::VesselCapacityExceeded
         );
-        assert_eq!(v.len(), 1);
-    }
-
-    #[test]
-    #[should_panic]
-    fn rejects_nonpositive_inertia_unwrap_panics() {
-        let mut v = Vessels::with_capacity(1);
-        let mut s = state();
-        s.inertia[0] = 0.0;
-        v.add(s).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v.state(0).position, before.position);
+        assert_eq!(v.state(0).velocity, before.velocity);
+        assert_eq!(v.state(0).orientation, before.orientation);
+        assert_eq!(v.state(0).angular_velocity, before.angular_velocity);
+        assert_eq!(v.state(0).inertia, before.inertia);
     }
 }
