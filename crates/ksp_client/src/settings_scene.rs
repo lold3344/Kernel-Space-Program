@@ -355,6 +355,23 @@ fn sprite_names(report: &Yaml) -> Result<HashMap<&str, &str>, SettingsSceneError
     Ok(names)
 }
 
+// Recovery values reflect the installed language. Use the original Settings keys instead.
+fn english_label(token: &str) -> &str {
+    match token {
+        "#autoLOC_900734" => "Settings",
+        "#autoLOC_149513" | "#autoLOC_190328" => "OK",
+        "#autoLOC_900739" => "Apply",
+        "#autoLOC_900735" => "Revert",
+        "#autoLOC_190768" | "#autoLOC_900535" => "Cancel",
+        "#autoLOC_900738" => "Reset",
+        "#autoLOC_900736" => "Reset Game Settings",
+        "#autoLOC_900737" => {
+            "Reset all game settings to their defaults and return to the main menu?"
+        }
+        _ => token,
+    }
+}
+
 fn apply_overlay(prefab: &Scene, data: &Yaml, report: &Yaml) -> Result<String, SettingsSceneError> {
     let components = data["components"]
         .as_hash()
@@ -407,16 +424,16 @@ fn apply_overlay(prefab: &Scene, data: &Yaml, report: &Yaml) -> Result<String, S
             }
             let value = if name == "m_text" {
                 let label = &report["labels"][id];
-                if label["token"] != *value || label["value"].as_str().is_none() {
+                let Some(token) = value.as_str().filter(|_| label["token"] == *value) else {
                     return Err(SettingsSceneError::Parse(format!(
                         "missing or mismatched label for {id}"
                     )));
-                }
-                &label["value"]
+                };
+                Yaml::String(english_label(token).into())
             } else {
-                value
+                value.clone()
             };
-            mono.insert(field.clone(), value.clone());
+            mono.insert(field.clone(), value);
         }
         if let Some(name) = sprites.get(id)
             && ui
