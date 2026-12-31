@@ -216,7 +216,7 @@ pub(crate) fn settings_data_path() -> PathBuf {
 
 fn migrate_overlay_guid(path: &Path, expected_guid: &str) -> Result<(), SettingsSceneError> {
     let content = read_asset(path)?;
-    let data = YamlLoader::load_from_str(&content)
+    let mut data = YamlLoader::load_from_str(&content)
         .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
     if data.len() != 1 || data[0]["schemaVersion"].as_i64() != Some(1) {
         return Ok(());
@@ -225,32 +225,83 @@ fn migrate_overlay_guid(path: &Path, expected_guid: &str) -> Result<(), Settings
         .as_str()
         .is_none_or(|guid| !guid.eq_ignore_ascii_case(expected_guid))
     {
-        let mut migrated = content
-            .lines()
-            .map(|line| {
-                if line.trim_start().starts_with("screenGuid:")
-                    || line.trim_start().starts_with("\"screenGuid\":")
-                {
-                    if line.trim_start().starts_with('"') {
-                        format!("  \"screenGuid\": \"{expected_guid}\",")
-                    } else {
-                        format!("screenGuid: \"{expected_guid}\"")
-                    }
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if content.ends_with('\n') {
-            migrated.push('\n');
-        }
-        std::fs::write(path, migrated).map_err(|source| SettingsSceneError::Io {
+        let root = data[0].as_mut_hash().ok_or_else(|| {
+            SettingsSceneError::Parse(format!(
+                "{}: overlay root must be a mapping",
+                path.display()
+            ))
+        })?;
+        root.insert(
+            Yaml::String("screenGuid".into()),
+            Yaml::String(expected_guid.into()),
+        );
+        let mut serialized = String::new();
+        YamlEmitter::new(&mut serialized)
+            .dump(&data[0])
+            .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
+        atomic_replace(path, serialized.as_bytes()).map_err(|source| SettingsSceneError::Io {
             path: path.to_owned(),
             source,
         })?;
     }
     Ok(())
+}
+
+fn atomic_replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing_file: *const u16, new_file: *const u16, flags: u32) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
 }
 
 fn read_overlay(path: &Path, guid: &str) -> Result<Yaml, SettingsSceneError> {
@@ -622,28 +673,36 @@ mod tests {
 
     #[test]
     fn schema_one_overlay_migrates_legacy_screen_guid_before_validation() {
-        let root = std::env::temp_dir().join(format!(
-            "ksp-settings-guid-migration-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
-        std::fs::write(
-            &path,
-            "{\n  \"schemaVersion\": 1,\n  \"screenGuid\": \"d4ecdd778dd663746a5d4a3a2a31c89f\",\n  \"components\": {}\n}\n",
-        )
-        .unwrap();
+        for (extension, source) in [
+            (
+                "json",
+                "{\n  \"schemaVersion\": 1,\n  \"screenGuid\": \"d4ecdd778dd663746a5d4a3a2a31c89f\",\n  \"components\": {},\n  \"preference\": \"keep\"\n}\n",
+            ),
+            (
+                "yaml",
+                "schemaVersion: 1\nscreenGuid: d4ecdd778dd663746a5d4a3a2a31c89f\ncomponents: {}\npreference: keep\n",
+            ),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "ksp-settings-guid-migration-{}-{}-{extension}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join(format!("settings.{extension}"));
+            std::fs::write(&path, source).unwrap();
 
-        let overlay = read_overlay(&path, "f0472126a25c0984fad047189efa0bdf").unwrap();
-        assert_eq!(
-            overlay["screenGuid"].as_str(),
-            Some("f0472126a25c0984fad047189efa0bdf")
-        );
-        assert_eq!(overlay["components"].as_hash().unwrap().len(), 0);
-        let _ = std::fs::remove_dir_all(root);
+            let overlay = read_overlay(&path, "f0472126a25c0984fad047189efa0bdf").unwrap();
+            assert_eq!(
+                overlay["screenGuid"].as_str(),
+                Some("f0472126a25c0984fad047189efa0bdf")
+            );
+            assert_eq!(overlay["components"].as_hash().unwrap().len(), 0);
+            assert_eq!(overlay["preference"].as_str(), Some("keep"));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
