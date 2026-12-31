@@ -47,6 +47,7 @@ pub struct BurnResult {
 /// Append-only fixed-capacity SoA. All allocations occur at construction;
 /// insertion and ticking never grow any array. IDs belong to this store and
 /// part IDs must belong to the same `VesselStore` throughout its lifetime.
+#[derive(Debug)]
 pub struct Propulsion {
     capacity: usize,
     propellant_capacity: usize,
@@ -87,6 +88,11 @@ impl Propulsion {
     }
     pub fn owner(&self, id: EngineId) -> Option<PartId> {
         self.owners.get(id.0).copied()
+    }
+
+    /// Read-only access to an engine's input configuration.
+    pub fn config_of(&self, id: EngineId) -> Option<EngineConfig> {
+        self.configs.get(id.0).copied()
     }
 
     /// Add an engine atomically. Duplicate resource IDs are rejected because

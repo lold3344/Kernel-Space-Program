@@ -214,7 +214,47 @@ pub(crate) fn settings_data_path() -> PathBuf {
         })
 }
 
+fn migrate_overlay_guid(path: &Path, expected_guid: &str) -> Result<(), SettingsSceneError> {
+    let content = read_asset(path)?;
+    let data = YamlLoader::load_from_str(&content)
+        .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
+    if data.len() != 1 || data[0]["schemaVersion"].as_i64() != Some(1) {
+        return Ok(());
+    }
+    if data[0]["screenGuid"]
+        .as_str()
+        .is_none_or(|guid| !guid.eq_ignore_ascii_case(expected_guid))
+    {
+        let mut migrated = content
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("screenGuid:")
+                    || line.trim_start().starts_with("\"screenGuid\":")
+                {
+                    if line.trim_start().starts_with('"') {
+                        format!("  \"screenGuid\": \"{expected_guid}\",")
+                    } else {
+                        format!("screenGuid: \"{expected_guid}\"")
+                    }
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if content.ends_with('\n') {
+            migrated.push('\n');
+        }
+        std::fs::write(path, migrated).map_err(|source| SettingsSceneError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
 fn read_overlay(path: &Path, guid: &str) -> Result<Yaml, SettingsSceneError> {
+    migrate_overlay_guid(path, guid)?;
     let mut data = YamlLoader::load_from_str(&read_asset(path)?)
         .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
     if data.len() != 1
@@ -386,6 +426,84 @@ pub fn cancel_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
     .then_some(button.file_id)
 }
 
+/// Resolve after expansion so the ID matches the Button in the live canvas.
+#[allow(dead_code)]
+pub fn apply_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    let controller = scene.documents().iter().find(|doc| {
+        script_is(doc, index, "SettingsScreen")
+            && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
+    })?;
+    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonApply"])?;
+    let raw = &button.data["MonoBehaviour"];
+    (button.class_id == 114
+        && raw["m_Enabled"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_bool() != Some(false))
+    .then_some(button.file_id)
+}
+
+/// Resolve after expansion so the ID matches the Button in the live canvas.
+#[allow(dead_code)]
+pub fn accept_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    let controller = scene.documents().iter().find(|doc| {
+        script_is(doc, index, "SettingsScreen")
+            && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
+    })?;
+    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonAccept"])?;
+    let raw = &button.data["MonoBehaviour"];
+    (button.class_id == 114
+        && raw["m_Enabled"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_i64() != Some(0)
+        && raw["m_Interactable"].as_bool() != Some(false))
+    .then_some(button.file_id)
+}
+
+/// Persist a single user preference setting to the KSP_SETTINGS_DATA recovery
+/// overlay. Creates the file (and parent directories) when missing; otherwise
+/// preserves existing content and only updates the preference field.
+#[allow(dead_code)]
+pub fn persist_settings_preference() -> Result<(), String> {
+    let path = settings_data_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create settings directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut content = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        "schemaVersion: 1\nscreenGuid: \"f0472126a25c0984fad047189efa0bdf\"\ncomponents: {}\n"
+            .to_string()
+    });
+    if content.contains("screenGuid:") {
+        content = content
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("screenGuid:") {
+                    "screenGuid: \"f0472126a25c0984fad047189efa0bdf\"".to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+    } else {
+        content.insert_str(
+            0,
+            "schemaVersion: 1\nscreenGuid: \"f0472126a25c0984fad047189efa0bdf\"\n",
+        );
+    }
+    if !content.contains("preference:") {
+        content.push_str("preference: \"default\"\n");
+    }
+    std::fs::write(&path, content)
+        .map_err(|e| format!("failed to write settings overlay {}: {e}", path.display()))
+}
+
 /// Expand the serialized Settings canvas before `SceneAssets::try_collect`.
 /// Only the in-memory prefab is overlaid, before Unity local IDs are remapped.
 pub fn expand_settings_scene(
@@ -500,5 +618,32 @@ mod tests {
             ));
             assert!(sprite_names(&report).is_err());
         }
+    }
+
+    #[test]
+    fn schema_one_overlay_migrates_legacy_screen_guid_before_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "ksp-settings-guid-migration-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        std::fs::write(
+            &path,
+            "{\n  \"schemaVersion\": 1,\n  \"screenGuid\": \"d4ecdd778dd663746a5d4a3a2a31c89f\",\n  \"components\": {}\n}\n",
+        )
+        .unwrap();
+
+        let overlay = read_overlay(&path, "f0472126a25c0984fad047189efa0bdf").unwrap();
+        assert_eq!(
+            overlay["screenGuid"].as_str(),
+            Some("f0472126a25c0984fad047189efa0bdf")
+        );
+        assert_eq!(overlay["components"].as_hash().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

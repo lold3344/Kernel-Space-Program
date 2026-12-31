@@ -309,6 +309,28 @@ mod tests {
     }
 
     #[test]
+    fn transition_waits_through_a_bounded_long_destination_load() {
+        let mut transition = runtime(1, 1, false, vec![]);
+        transition.begin().unwrap();
+        let delta = 1.0 / 60.0;
+        let steps = 10_000;
+        for step in 1..=steps {
+            assert!(matches!(
+                transition.tick(delta, false).unwrap(),
+                TransitionCommand::Wait { elapsed_seconds }
+                    if elapsed_seconds == transition.elapsed_seconds()
+                        && (elapsed_seconds - delta * step as f64).abs() < 1e-9
+            ));
+            assert_eq!(transition.phase(), TransitionPhase::WaitingForDestination);
+        }
+        assert_eq!(
+            transition.tick(delta, true).unwrap(),
+            TransitionCommand::HandoffToDestination
+        );
+        assert_eq!(transition.phase(), TransitionPhase::HandedOff);
+    }
+
+    #[test]
     fn transition_preserves_host_presentation_when_scene_has_no_render_path() {
         let listeners = vec![
             AudioListenerData {

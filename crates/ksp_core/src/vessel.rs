@@ -58,6 +58,15 @@ impl VesselStore {
         self.vessel_capacity
     }
 
+    /// Number of parts owned by this store.
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty()
+    }
+
     pub fn owner(&self, part: PartId) -> Result<VesselId, VesselError> {
         self.owners
             .get(part.0)

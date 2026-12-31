@@ -8,6 +8,9 @@ use crate::unity::{Document, Scene};
 use std::path::Path;
 use yaml_rust2::Yaml;
 
+mod camera;
+pub use camera::{FlightCameraRig, find_flight_camera_rig};
+
 /// Flight scene content loaded through the same prefab, graph, and mesh loaders
 /// used by the client scenes. This represents original serialized scene and
 /// render assets only; it does not start simulation or execute behaviour scripts.
@@ -18,6 +21,10 @@ pub struct LoadedFlightScene {
 }
 
 impl LoadedFlightScene {
+    pub fn camera_rig(&self) -> Result<Option<FlightCameraRig<'_>>, String> {
+        find_flight_camera_rig(&self.assets)
+    }
+
     pub fn input_handlers(&self) -> FlightInputSearch<'_> {
         find_flight_input_handlers(&self.assets.documents, Some(&self.index))
     }

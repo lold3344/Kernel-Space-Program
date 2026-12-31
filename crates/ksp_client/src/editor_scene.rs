@@ -11,6 +11,9 @@ use ksp_assets::{
     SceneAssets, guid::GuidIndex, scene_graph::Camera, ui::ComponentKind, unity::Scene,
 };
 
+#[path = "editor_scene/vab_model.rs"]
+mod vab_model;
+
 /// Takes the original, unexpanded editor scene and the client's existing index.
 pub fn collect_editor_assets(scene: &Scene, index: &GuidIndex) -> Result<SceneAssets, String> {
     let scene = ksp_assets::prefab::with_canvas_spawners(scene, index)?;

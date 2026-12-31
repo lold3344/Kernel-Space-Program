@@ -248,6 +248,13 @@ impl FlightReplay {
         })
     }
 
+    /// Drops queued stage events without resetting the lifetime sequence guard.
+    pub fn clear_pending_stage_events(&mut self) {
+        self.events.fill(None);
+        self.event_head = 0;
+        self.event_len = 0;
+    }
+
     /// Enqueues an event if its sequence is strictly larger than every sequence
     /// accepted previously. Sequence ordering is lifetime-wide and does not
     /// reset when the queue is drained, preventing a replayed event ID from being
@@ -318,6 +325,10 @@ impl FlightReplay {
 
     pub fn next_tick(&self) -> u64 {
         self.next_tick
+    }
+
+    pub fn tick_seconds(&self) -> f64 {
+        self.tick_seconds
     }
 }
 

@@ -949,6 +949,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "ksp_assets",
+ "ksp_core",
  "ksp_launcher",
  "ksp_render",
  "rustydotnet",
@@ -959,6 +960,9 @@ dependencies = [
 [[package]]
 name = "ksp_core"
 version = "0.1.0"
+dependencies = [
+ "ksp_assets",
+]
 
 [[package]]
 name = "ksp_launcher"

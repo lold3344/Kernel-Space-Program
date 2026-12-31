@@ -257,6 +257,8 @@ struct LoadedScene {
     scripts: Option<ScriptScene>,
     menu_buttons: Vec<MenuButton>,
     settings_cancel: Option<i64>,
+    settings_apply: Option<i64>,
+    settings_accept: Option<i64>,
 }
 
 struct MenuButton {
@@ -919,6 +921,16 @@ impl LoadedScene {
         } else {
             None
         };
+        let settings_apply = if phase == Phase::Settings {
+            settings_scene::apply_button(&scene, index)
+        } else {
+            None
+        };
+        let settings_accept = if phase == Phase::Settings {
+            settings_scene::accept_button(&scene, index)
+        } else {
+            None
+        };
         let menu_buttons = MenuButton::collect(&scene, &graph);
         let animation = if scene.documents().iter().any(|doc| {
             doc.class_id == 114
@@ -949,6 +961,8 @@ impl LoadedScene {
             scripts,
             menu_buttons,
             settings_cancel,
+            settings_apply,
+            settings_accept,
         })
     }
 }
@@ -1573,6 +1587,27 @@ impl ApplicationHandler<LoadEvent> for App {
                 {
                     if scene.settings_cancel == Some(element.id) {
                         self.return_to_menu();
+                    } else if scene.settings_apply == Some(element.id) {
+                        match settings_scene::persist_settings_preference() {
+                            Ok(()) => {
+                                self.status_message = Some("Settings applied and saved.".into());
+                            }
+                            Err(err) => {
+                                self.status_message =
+                                    Some(format!("Failed to save settings: {err}"));
+                            }
+                        }
+                    } else if scene.settings_accept == Some(element.id) {
+                        match settings_scene::persist_settings_preference() {
+                            Ok(()) => {
+                                self.status_message = Some("Settings accepted and saved.".into());
+                                self.return_to_menu();
+                            }
+                            Err(err) => {
+                                self.status_message =
+                                    Some(format!("Failed to save settings: {err}"));
+                            }
+                        }
                     } else {
                         self.status_message = Some(
                             if self.phase == Phase::Settings {

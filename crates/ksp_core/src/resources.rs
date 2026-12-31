@@ -127,6 +127,7 @@ use crate::vessel::VesselStore;
 /// for the lifetime of this collection; IDs from different stores are indistinguishable.
 /// Higher priorities are drained/filled first. Equal-priority tanks share the
 /// transfer in proportion to their available amount (or free space when filling).
+#[derive(Debug)]
 pub struct RoutedResources {
     parts: Vec<PartId>,
     ids: Vec<i32>,

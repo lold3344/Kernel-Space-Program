@@ -1,11 +1,13 @@
 pub mod animation;
 pub mod asset_parser;
 pub mod config;
+pub mod craft;
 pub mod flight_scene;
 pub mod guid;
 pub mod legacy_text_mesh;
 pub mod material;
 pub mod mesh;
+pub mod part_catalogue;
 pub mod prefab;
 pub mod scene_graph;
 pub mod scene_meshes;

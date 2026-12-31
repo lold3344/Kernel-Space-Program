@@ -4,6 +4,7 @@
 //! example metres and seconds); `mu` is the body's standard gravitational
 //! parameter in length³/time². Particles do not gravitate towards one another.
 
+pub mod assembly;
 pub mod autopilot;
 pub mod control;
 pub mod engine;
@@ -15,6 +16,7 @@ pub mod part;
 pub mod propulsion;
 pub mod resource;
 pub mod resources;
+pub mod session;
 pub mod vessel;
 
 /// Acceleration towards a point mass at the origin, `-mu * r / |r|³`.

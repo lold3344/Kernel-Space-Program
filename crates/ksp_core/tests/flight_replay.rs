@@ -1,6 +1,8 @@
+use ksp_core::flight::{FlightIntegrator, VesselState};
 use ksp_core::flight_control::{
     FlightCommand, FlightReplay, ReplayError, STAGE_EVENT_CAPACITY, StageEvent,
 };
+use ksp_core::session::{Session, SessionCommand, SessionError};
 
 fn replay_at_fps(fps: u32) -> Vec<(u64, FlightCommand, Option<StageEvent>)> {
     let mut replay = FlightReplay::new(1.0 / 120.0, 8).unwrap();
@@ -187,6 +189,75 @@ fn capped_catch_up_discards_whole_backlog_and_keeps_fractional_remainder() {
 }
 
 #[test]
+fn capped_catch_up_preserves_undelivered_stage_events_in_fifo_order() {
+    let mut replay = FlightReplay::new(1.0, 2).unwrap();
+    let command = FlightCommand::ThrottleAttitude {
+        throttle: 0.0,
+        attitude: [0.0; 3],
+    };
+    for sequence in 0..STAGE_EVENT_CAPACITY as u64 {
+        replay
+            .queue_stage_event(StageEvent {
+                sequence,
+                stage: sequence as u32,
+            })
+            .unwrap();
+    }
+
+    let mut delivered = Vec::new();
+    assert_eq!(
+        replay.advance(8.0, command, |tick, _, event| {
+            delivered.push((tick, event));
+        }),
+        Ok(2)
+    );
+    assert_eq!(
+        delivered,
+        vec![
+            (
+                0,
+                Some(StageEvent {
+                    sequence: 0,
+                    stage: 0,
+                }),
+            ),
+            (
+                1,
+                Some(StageEvent {
+                    sequence: 1,
+                    stage: 1,
+                }),
+            ),
+        ]
+    );
+
+    let mut later = Vec::new();
+    assert_eq!(
+        replay.advance(2.0, command, |tick, _, event| later.push((tick, event))),
+        Ok(2)
+    );
+    assert_eq!(
+        later,
+        vec![
+            (
+                2,
+                Some(StageEvent {
+                    sequence: 2,
+                    stage: 2,
+                }),
+            ),
+            (
+                3,
+                Some(StageEvent {
+                    sequence: 3,
+                    stage: 3,
+                }),
+            ),
+        ]
+    );
+}
+
+#[test]
 fn boundary_policy_and_overflow_rejection_are_deterministic_and_transactional() {
     let mut replay = FlightReplay::new(1.0, 4).unwrap();
     let command = FlightCommand::ThrottleAttitude {
@@ -253,4 +324,148 @@ fn invalid_configuration_and_commands_are_reported() {
         Err(ReplayError::InvalidElapsed)
     );
     assert_eq!(replay.next_tick(), 0);
+}
+
+#[test]
+fn session_physics_replay_commits_command_and_stage_driven_body_state() {
+    fn run(partitions: &[f64]) -> (VesselState, Vec<(u64, Option<StageEvent>)>) {
+        let dt = 1.0;
+        let integrator = FlightIntegrator::new(dt, 0.0).unwrap();
+        let mut session = Session::new(dt, 4, 1).unwrap();
+        let vessel = session
+            .register_vessel(VesselState {
+                position: [1.0, 0.0, 0.0],
+                velocity: [0.0; 3],
+                orientation: [1.0, 0.0, 0.0, 0.0],
+                angular_velocity: [0.0; 3],
+                inertia: [1.0; 3],
+            })
+            .unwrap();
+        session
+            .submit_active(FlightCommand::ThrustDirection {
+                throttle: 0.5,
+                direction: [1.0, 0.0, 0.0],
+            })
+            .unwrap();
+        session
+            .submit(SessionCommand::Stage(StageEvent {
+                sequence: 1,
+                stage: 3,
+            }))
+            .unwrap();
+
+        let mut events = Vec::new();
+        for elapsed in partitions {
+            session
+                .advance_physics(
+                    *elapsed,
+                    &integrator,
+                    |tick, _, commands, event, vessels, inputs| {
+                        events.push((tick, event));
+                        assert_eq!(vessels.len(), inputs.len());
+                        for (index, vessel_state) in vessels.iter().enumerate() {
+                            let throttle = commands
+                                .iter()
+                                .find(|(id, _)| *id == vessel_state.id)
+                                .map(|(_, command)| match command {
+                                    FlightCommand::ThrustDirection {
+                                        throttle,
+                                        direction,
+                                    } => {
+                                        inputs[index].force =
+                                            direction.map(|axis| axis * *throttle * 2.0);
+                                        *throttle
+                                    }
+                                    FlightCommand::ThrottleAttitude { .. } => 0.0,
+                                })
+                                .unwrap_or(0.0);
+                            if event.is_some() {
+                                inputs[index].force[2] = 2.0;
+                            }
+                            inputs[index].mass = 2.0;
+                            assert_eq!(throttle, 0.5);
+                        }
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(session.next_tick(), 2);
+        assert_eq!(session.simulation_time(), 2.0);
+        (session.vessel(vessel).unwrap().body, events)
+    }
+
+    let whole = run(&[2.0]);
+    let partitioned = run(&[0.25, 0.75, 0.5, 0.5]);
+    assert_eq!(whole.0.position, partitioned.0.position);
+    assert_eq!(whole.0.velocity, partitioned.0.velocity);
+    assert_eq!(whole.0.orientation, partitioned.0.orientation);
+    assert_eq!(whole.0.angular_velocity, partitioned.0.angular_velocity);
+    assert_eq!(whole.0.inertia, partitioned.0.inertia);
+    assert_eq!(whole.1, partitioned.1);
+    assert_eq!(
+        whole.1,
+        vec![
+            (
+                0,
+                Some(StageEvent {
+                    sequence: 1,
+                    stage: 3
+                })
+            ),
+            (1, None)
+        ]
+    );
+    assert_eq!(whole.0.position, [2.0, 0.0, 1.5]);
+    assert_eq!(whole.0.velocity, [1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn session_physics_failure_preserves_time_replay_and_registered_state() {
+    let dt = 0.5;
+    let integrator = FlightIntegrator::new(dt, 0.0).unwrap();
+    let mut session = Session::new(dt, 2, 1).unwrap();
+    let vessel = session
+        .register_vessel(VesselState {
+            position: [1.0, 0.0, 0.0],
+            velocity: [0.0; 3],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            angular_velocity: [0.0; 3],
+            inertia: [1.0; 3],
+        })
+        .unwrap();
+    session
+        .submit(SessionCommand::Stage(StageEvent {
+            sequence: 4,
+            stage: 2,
+        }))
+        .unwrap();
+    let original = session.vessel(vessel).unwrap().body;
+    assert_eq!(
+        session.advance_physics(0.5, &integrator, |_, _, _, _, _, inputs| {
+            inputs[0].mass = 0.0;
+        }),
+        Err(SessionError::Physics(
+            ksp_core::flight::FlightError::InvalidTickInput { index: 0 }
+        ))
+    );
+    assert_eq!(session.next_tick(), 0);
+    assert_eq!(session.simulation_time(), 0.0);
+    let after = session.vessel(vessel).unwrap().body;
+    assert_eq!(after.position, original.position);
+    assert_eq!(after.velocity, original.velocity);
+
+    let mut retried_event = None;
+    session
+        .advance_physics(0.5, &integrator, |_, _, _, event, _, _| {
+            retried_event = event;
+        })
+        .unwrap();
+    assert_eq!(
+        retried_event,
+        Some(StageEvent {
+            sequence: 4,
+            stage: 2,
+        })
+    );
+    assert_eq!(session.next_tick(), 1);
 }
