@@ -235,16 +235,20 @@ fn migrate_overlay_guid(path: &Path, expected_guid: &str) -> Result<(), Settings
             Yaml::String("screenGuid".into()),
             Yaml::String(expected_guid.into()),
         );
-        let mut serialized = String::new();
-        YamlEmitter::new(&mut serialized)
-            .dump(&data[0])
-            .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
-        atomic_replace(path, serialized.as_bytes()).map_err(|source| SettingsSceneError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
+        write_overlay(path, &data[0])?;
     }
     Ok(())
+}
+
+fn write_overlay(path: &Path, data: &Yaml) -> Result<(), SettingsSceneError> {
+    let mut serialized = String::new();
+    YamlEmitter::new(&mut serialized)
+        .dump(data)
+        .map_err(|error| SettingsSceneError::Parse(format!("{}: {error}", path.display())))?;
+    atomic_replace(path, serialized.as_bytes()).map_err(|source| SettingsSceneError::Io {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 fn atomic_replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -514,7 +518,10 @@ pub fn accept_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
 /// preserves existing content and only updates the preference field.
 #[allow(dead_code)]
 pub fn persist_settings_preference() -> Result<(), String> {
-    let path = settings_data_path();
+    persist_preference_at(&settings_data_path())
+}
+
+fn persist_preference_at(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -523,36 +530,32 @@ pub fn persist_settings_preference() -> Result<(), String> {
             )
         })?;
     }
-    let mut content = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        "schemaVersion: 1\nscreenGuid: \"f0472126a25c0984fad047189efa0bdf\"\ncomponents: {}\n"
-            .to_string()
-    });
-    if content.contains("screenGuid:") {
-        content = content
-            .lines()
-            .map(|line| {
-                if line.trim_start().starts_with("screenGuid:") {
-                    "screenGuid: \"f0472126a25c0984fad047189efa0bdf\"".to_string()
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !content.ends_with('\n') {
-            content.push('\n');
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            "schemaVersion: 1\nscreenGuid: f0472126a25c0984fad047189efa0bdf\ncomponents: {}\n"
+                .into()
         }
-    } else {
-        content.insert_str(
-            0,
-            "schemaVersion: 1\nscreenGuid: \"f0472126a25c0984fad047189efa0bdf\"\n",
-        );
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut docs =
+        YamlLoader::load_from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
+    if docs.len() != 1
+        || docs[0]["schemaVersion"].as_i64() != Some(1)
+        || docs[0]["screenGuid"].as_str().is_none()
+        || docs[0]["components"].as_hash().is_none()
+    {
+        return Err(format!("{}: invalid Settings overlay", path.display()));
     }
-    if !content.contains("preference:") {
-        content.push_str("preference: \"default\"\n");
+    if !docs[0]["preference"].is_badvalue() {
+        return Ok(());
     }
-    std::fs::write(&path, content)
-        .map_err(|e| format!("failed to write settings overlay {}: {e}", path.display()))
+    let root = docs[0].as_mut_hash().ok_or("invalid Settings root")?;
+    root.insert(
+        Yaml::String("preference".into()),
+        Yaml::String("default".into()),
+    );
+    write_overlay(path, &docs[0]).map_err(|e| e.to_string())
 }
 
 /// Expand the serialized Settings canvas before `SceneAssets::try_collect`.
@@ -669,6 +672,24 @@ mod tests {
             ));
             assert!(sprite_names(&report).is_err());
         }
+    }
+
+    #[test]
+    fn preference_round_trip_preserves_json_fields_and_rejects_invalid_input() {
+        let path = std::env::temp_dir().join(format!("settings-save-{}.json", std::process::id()));
+        let source = r#"{"schemaVersion":1,"screenGuid":"current","components":{"123":{"screenGuid":"nested","preference":"custom"}}}"#;
+        std::fs::write(&path, source).unwrap();
+        persist_preference_at(&path).unwrap();
+        let saved = yaml(&read_asset(&path).unwrap());
+        assert_eq!(saved["screenGuid"].as_str(), Some("current"));
+        assert_eq!(saved["components"], yaml(source)["components"]);
+        assert_eq!(saved["preference"].as_str(), Some("default"));
+        for invalid in ["{", "schemaVersion: 2\nscreenGuid: current\ncomponents: {}"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(persist_preference_at(&path).is_err());
+            assert_eq!(read_asset(&path).unwrap(), invalid);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
