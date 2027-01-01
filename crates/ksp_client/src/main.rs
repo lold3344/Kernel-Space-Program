@@ -1068,6 +1068,7 @@ struct App {
     hits: Vec<(OverlayRect, usize)>,
     settings_focus: Option<usize>,
     reset_open: bool,
+    reset_presented: bool,
     draft_fullscreen: bool,
     shift_down: bool,
     pointer: Option<[f32; 2]>,
@@ -1083,7 +1084,8 @@ impl App {
     fn move_settings_focus(&mut self, backwards: bool) {
         let n = self.hits.len();
         if n == 0 {
-            self.settings_focus = None;
+            // A resize or popup transition clears hit boxes until the next frame.
+            // Keep the intended focus, especially Cancel in the reset dialog.
             return;
         }
         // Keep draw order intact for pointer hit testing.
@@ -1955,7 +1957,9 @@ impl ApplicationHandler<LoadEvent> for App {
                                     a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
                                 })
                             });
-                        self.settings_focus = focused.map(|(_, i)| *i);
+                        if let Some((_, i)) = focused {
+                            self.settings_focus = Some(*i);
+                        }
                         if let Some(&(r, _)) = focused
                             && let Some(font) = scene.canvas.fonts.first()
                             && let Some(&texture) = self.ui_textures.fonts.first()
@@ -2047,6 +2051,14 @@ impl ApplicationHandler<LoadEvent> for App {
                                 "First frame: {:?}; {count} cameras, {} UI quads",
                                 self.phase,
                                 self.images.len()
+                            );
+                        }
+                        Ok(FrameStatus::Presented) if self.reset_presented != self.reset_open => {
+                            self.reset_presented = self.reset_open;
+                            eprintln!(
+                                "Settings: reset dialog visible={}; buttons={}",
+                                self.reset_open,
+                                self.hits.len()
                             );
                         }
                         Ok(status) => {
@@ -2155,6 +2167,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 self.images = Vec::with_capacity(images);
                 self.hits = Vec::with_capacity(buttons);
                 self.reset_open = false;
+                self.reset_presented = false;
                 self.draft_fullscreen = self
                     .window
                     .as_ref()
@@ -2242,6 +2255,17 @@ mod tests {
                 "{scene_name}: image/rawimg with texture guid kept={img_keep} dropped(empty)={img_drop}"
             );
         }
+    }
+
+    #[test]
+    fn pending_dialog_cancel_focus_survives_input_before_layout() {
+        let mut app = super::App {
+            settings_focus: Some(7),
+            reset_open: true,
+            ..Default::default()
+        };
+        app.move_settings_focus(false);
+        assert_eq!(app.settings_focus, Some(7));
     }
 
     #[test]
