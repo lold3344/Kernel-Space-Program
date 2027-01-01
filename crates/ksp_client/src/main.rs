@@ -9,6 +9,7 @@ mod loading;
 mod menu;
 mod prepare;
 mod runtime;
+mod save_browser;
 mod scene_bind;
 mod settings_scene;
 mod space_center_scene;
@@ -469,6 +470,7 @@ struct ScriptScene {
 }
 
 enum LoadEvent {
+    Saves(u64, Result<ksp_assets::saves::Catalog, String>),
     Progress(String),
     GuidIndex(Arc<GuidIndex>),
     Fraction(String, f32),
@@ -1079,6 +1081,8 @@ struct App {
     proxy: Option<EventLoopProxy<LoadEvent>>,
     loading_continue: Option<std::sync::mpsc::SyncSender<()>>,
     status_message: Option<String>,
+    save_browser: Option<save_browser::Browser>,
+    save_request: u64,
 }
 
 impl App {
@@ -1198,7 +1202,7 @@ impl App {
 
     fn menu_hit(&self) -> Option<usize> {
         let scene = self.scene.as_ref()?;
-        if self.phase != Phase::MainMenu {
+        if self.phase != Phase::MainMenu || self.save_browser.is_some() {
             return None;
         }
         let point = self.pointer?;
@@ -1580,6 +1584,20 @@ impl ApplicationHandler<LoadEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LoadEvent) {
         match event {
+            LoadEvent::Saves(id, result) => {
+                if id == self.save_request
+                    && let Some(browser) = &mut self.save_browser
+                {
+                    if let Ok(catalog) = &result {
+                        eprintln!(
+                            "Continue Game: {} saves, {} skipped",
+                            catalog.saves.len(),
+                            catalog.skipped
+                        );
+                    }
+                    browser.result = Some(result);
+                }
+            }
             LoadEvent::Progress(message) => eprintln!("{message}"),
             LoadEvent::Fraction(title, fraction) => {
                 self.loading_fraction = fraction;
@@ -1636,6 +1654,22 @@ impl ApplicationHandler<LoadEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } if self.save_browser.is_some() => {
+                if event.state.is_pressed()
+                    && let winit::keyboard::Key::Named(key) = event.logical_key
+                    && !(event.repeat
+                        && matches!(
+                            key,
+                            winit::keyboard::NamedKey::Escape | winit::keyboard::NamedKey::Enter
+                        ))
+                    && self
+                        .save_browser
+                        .as_mut()
+                        .is_some_and(|browser| browser.key(key))
+                {
+                    self.save_browser = None;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed()
                     && event.logical_key
@@ -1694,6 +1728,9 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                if let Some(browser) = &mut self.save_browser {
+                    browser.cancel_press();
+                }
                 self.pointer = None;
                 self.pressed = None;
                 self.menu_pressed = None;
@@ -1704,6 +1741,19 @@ impl ApplicationHandler<LoadEvent> for App {
                 ..
             } => {
                 if self.navigation_pending || !self.scene_presented {
+                    return;
+                }
+                if let Some(browser) = &mut self.save_browser
+                    && let Some(window) = &self.window
+                {
+                    let size = window.inner_size();
+                    if browser.pointer(
+                        [size.width as f32, size.height as f32],
+                        self.pointer,
+                        state.is_pressed(),
+                    ) {
+                        self.save_browser = None;
+                    }
                     return;
                 }
                 let hit = self.hit();
@@ -1730,6 +1780,9 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                         "Back" | "Start Game" => {
+                            if self.trace_menu_hits {
+                                eprintln!("Menu activation: {}", button.name);
+                            }
                             let to_game_modes = button.name == "Start Game";
                             if let Some(menu) = &mut scene.menu {
                                 menu.go_to_stage(usize::from(to_game_modes));
@@ -1751,10 +1804,16 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                         "Continue Game" => {
-                            self.status_message = Some(
-                                "Continue Game is unavailable: save selection is not implemented yet."
-                                    .into(),
-                            );
+                            self.status_message = None;
+                            if let Some(proxy) = self.proxy.clone() {
+                                self.save_request += 1;
+                                let id = self.save_request;
+                                self.save_browser = Some(save_browser::Browser::default());
+                                std::thread::spawn(move || {
+                                    let _ = proxy
+                                        .send_event(LoadEvent::Saves(id, save_browser::scan()));
+                                });
+                            }
                         }
                         other => {
                             self.status_message =
@@ -2028,6 +2087,19 @@ impl ApplicationHandler<LoadEvent> for App {
                             message,
                         );
                     }
+                    let mut browser_drawn = false;
+                    if let Some(browser) = &self.save_browser
+                        && let Some(font) = scene.canvas.fonts.first()
+                        && let Some(&texture) = self.ui_textures.fonts.first()
+                    {
+                        browser.draw(
+                            [size.width as f32, size.height as f32],
+                            font,
+                            texture,
+                            &mut self.images,
+                        );
+                        browser_drawn = true;
+                    }
                     if let Err(error) = self.ui_textures.sync_fonts(renderer, &scene.canvas.fonts) {
                         self.fail(event_loop, format!("Font atlas upload failed: {error}"));
                         return;
@@ -2061,6 +2133,13 @@ impl ApplicationHandler<LoadEvent> for App {
                                 self.phase,
                                 self.images.len()
                             );
+                        }
+                        Ok(FrameStatus::Presented) if browser_drawn => {
+                            if self.trace_menu_hits
+                                && let Some(browser) = &mut self.save_browser
+                            {
+                                browser.trace_presented();
+                            }
                         }
                         Ok(FrameStatus::Presented) if self.reset_presented != self.reset_open => {
                             self.reset_presented = self.reset_open;
@@ -2177,6 +2256,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 self.hits = Vec::with_capacity(buttons);
                 self.reset_open = false;
                 self.reset_presented = false;
+                self.save_browser = None;
                 self.draft_fullscreen = self
                     .window
                     .as_ref()

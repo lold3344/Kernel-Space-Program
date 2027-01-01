@@ -1,0 +1,170 @@
+//! Read-only index of stock save slots. Do not confuse scenarios or backups with campaigns.
+use crate::config::{self, Node};
+use std::{fs, path::Path};
+
+#[derive(Debug)]
+pub struct Save {
+    pub title: String,
+    pub mode: String,
+    pub version: String,
+    pub ut: f64,
+    pub vessels: Vec<String>,
+}
+
+fn one<'a>(parent: &'a Node, name: &str) -> Result<&'a Node, String> {
+    let mut nodes = parent.children(name);
+    let first = nodes.next().ok_or_else(|| format!("Missing {name}"))?;
+    if nodes.next().is_some() {
+        return Err(format!("Duplicate {name}"));
+    }
+    Ok(first)
+}
+
+fn parse(text: &str) -> Result<Save, String> {
+    let root = config::parse(text.trim_start_matches('\u{feff}'))?;
+    let game = one(&root, "GAME")?;
+    let flight = one(game, "FLIGHTSTATE")?;
+    let flight_ut = flight
+        .required("UT")?
+        .parse::<f64>()
+        .map_err(|_| "Invalid UT")?;
+    let game_ut = game
+        .required("UT")?
+        .parse::<f64>()
+        .map_err(|_| "Invalid UT")?;
+    if !flight_ut.is_finite()
+        || flight_ut < 0.
+        || !game_ut.is_finite()
+        || game_ut < 0.
+        || (flight_ut - game_ut).abs() > flight_ut.abs().max(1.) * 1e-10
+    {
+        return Err("Invalid UT".into());
+    }
+    let vessels = flight
+        .children("VESSEL")
+        .map(|v| {
+            let field = |key| {
+                v.values(key)
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("?")
+            };
+            format!(
+                "{}  |  {}  |  {}",
+                field("name"),
+                field("type"),
+                field("sit")
+            )
+        })
+        .collect();
+    Ok(Save {
+        title: game.required("Title")?.into(),
+        mode: game.required("Mode")?.into(),
+        version: game.required("version")?.into(),
+        ut: flight_ut,
+        vessels,
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub saves: Vec<Save>,
+    pub skipped: usize,
+}
+
+pub fn scan(root: &Path) -> std::io::Result<Catalog> {
+    let mut catalog = Catalog::default();
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir()
+            || matches!(
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "scenarios" | "training"
+            )
+        {
+            continue;
+        }
+        let path = entry.path().join("persistent.sfs");
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => paths.push((meta.modified().ok(), path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => catalog.skipped += 1,
+        }
+    }
+    paths.sort_by(|a, b| b.cmp(a));
+    for (_, path) in paths {
+        match fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse(&text))
+        {
+            Ok(save) => catalog.saves.push(save),
+            Err(reason) => {
+                eprintln!("Skipping {}: {reason}", path.display());
+                catalog.skipped += 1;
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SAMPLE: &str = "GAME {\nTitle = Test\nversion = 1.12.5\nMode = SANDBOX\nUT = 42.5\nSCENARIO { VESSEL {} }\nFLIGHTSTATE {\nUT = 42.5\nVESSEL { name = Probe }\nVESSEL { name = Ship }\n}\n}";
+
+    #[test]
+    fn only_direct_vessels_and_unambiguous_clock_are_accepted() {
+        let save = parse(&format!("\u{feff}{SAMPLE}")).unwrap();
+        assert_eq!(save.vessels.len(), 2);
+        assert_eq!(save.ut, 42.5);
+        for invalid in ["NaN", "inf", "-1", "42\nUT = 9"] {
+            assert!(parse(&SAMPLE.replace("42.5", invalid)).is_err());
+        }
+        assert!(parse(&SAMPLE.replace("UT = 42.5", "UT = 0",)).is_err());
+        assert!(parse(&format!("{SAMPLE}\n{SAMPLE}")).is_err());
+    }
+
+    #[test]
+    fn invalid_slot_does_not_hide_good_slots_or_include_training() {
+        let root = std::env::temp_dir().join(format!(
+            "ksp-index-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for (dir, content) in [
+            ("campaign", SAMPLE),
+            ("training", SAMPLE),
+            ("bad", "GAME {"),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("persistent.sfs"), content).unwrap();
+        }
+        let external = root.join("outside");
+        fs::create_dir(&external).unwrap();
+        let external_save = external.join("persistent.sfs");
+        fs::write(&external_save, SAMPLE).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_save, root.join("linked/persistent.sfs")).unwrap();
+        #[cfg(windows)]
+        {
+            fs::create_dir(root.join("linked")).unwrap();
+            std::os::windows::fs::symlink_file(&external_save, root.join("linked/persistent.sfs")).unwrap();
+        }
+        let catalog = scan(&root).unwrap();
+        assert_eq!((catalog.saves.len(), catalog.skipped), (1, 2));
+        assert_eq!(
+            fs::read_to_string(root.join("campaign/persistent.sfs")).unwrap(),
+            SAMPLE
+        );
+        assert_eq!(fs::read_to_string(external_save).unwrap(), SAMPLE);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -30,9 +30,24 @@ fn ksp_assembly_candidates(root: &Path) -> [PathBuf; 3] {
     ]
 }
 
+fn steam_game(steam_root: &Path) -> PathBuf {
+    steam_root.join("steamapps/common/Kerbal Space Program")
+}
+
 fn steam_assembly(steam_root: &Path) -> PathBuf {
-    steam_root
-        .join("steamapps/common/Kerbal Space Program/KSP_x64_Data/Managed/Assembly-CSharp.dll")
+    steam_game(steam_root).join("KSP_x64_Data/Managed/Assembly-CSharp.dll")
+}
+
+pub fn saves_root() -> Option<PathBuf> {
+    std::env::var_os("KSP_SAVES_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ksp_dir()
+                .ok()
+                .map(|p| p.join("saves"))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| steam_prefix().map(|p| steam_game(&p).join("saves")))
 }
 
 fn first_existing_assembly(
@@ -70,13 +85,16 @@ pub fn managed_assembly() -> Result<PathBuf, String> {
 /// Attempt to locate a Steam install of KSP via `STEAM_DIR` or standard
 /// Windows registry / steam registry, returning the managed assembly path.
 fn find_steam_assembly() -> Option<PathBuf> {
-    let steam_root = std::env::var("STEAM_DIR")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(discover_steam_prefix)?;
+    let steam_root = steam_prefix()?;
 
     let dll = steam_assembly(&steam_root);
     if dll.is_file() { Some(dll) } else { None }
+}
+
+fn steam_prefix() -> Option<PathBuf> {
+    std::env::var_os("STEAM_DIR")
+        .map(PathBuf::from)
+        .or_else(discover_steam_prefix)
 }
 
 /// Discover the Steam install prefix on Windows via the registry.
@@ -95,7 +113,7 @@ fn discover_steam_prefix() -> Option<PathBuf> {
             .ok()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let line = stdout.lines().find(|l| l.contains("InstallPath"))?;
-        let path = line.split_whitespace().last()?.trim();
+        let path = line.split_once("REG_SZ")?.1.trim();
         if !path.is_empty() && Path::new(path).is_dir() {
             return Some(PathBuf::from(path));
         }

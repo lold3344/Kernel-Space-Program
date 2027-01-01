@@ -55,7 +55,7 @@ def press(hwnd, pid, *keys):
         gui.PostMessage(hwnd, vk.WM_KEYUP, key, bits | 0xc0000000)
 
 
-def click_settings(process, hwnd, log):
+def click_menu(process, hwnd, log, name):
     # Search the animated menu using pointer hit feedback, without moving the desktop cursor.
     _, _, width, height = gui.GetClientRect(hwnd)
     step = max(6, height // 50)
@@ -67,7 +67,7 @@ def click_settings(process, hwnd, log):
                     raise RuntimeError('Client window changed')
                 for x in range(step, width, step * 2):
                     gui.SendMessageTimeout(hwnd, vk.WM_MOUSEMOVE, 0, x | (y << 16), 2, 2000)
-                hits = re.findall(r'Menu hit: Settings at (\d+),(\d+)', stream.read())
+                hits = re.findall(rf'Menu hit: {re.escape(name)} at (\d+),(\d+)', stream.read())
                 if hits:
                     x, y = map(int, hits[len(hits) // 2])
                     point = x | (y << 16)
@@ -75,7 +75,7 @@ def click_settings(process, hwnd, log):
                     gui.PostMessage(hwnd, vk.WM_LBUTTONDOWN, vk.MK_LBUTTON, point)
                     gui.PostMessage(hwnd, vk.WM_LBUTTONUP, 0, point)
                     return
-    raise RuntimeError('Settings was not reachable in the menu')
+    raise RuntimeError(f'{name} was not reachable in the menu')
 
 
 def run(exe, path, action, expected):
@@ -96,7 +96,7 @@ def run(exe, path, action, expected):
             if action == 'menu':
                 logged('First frame: MainMenu;', timeout=120)
                 hwnd = window_for(process.pid)
-                click_settings(process, hwnd, log)
+                click_menu(process, hwnd, log, 'Settings')
                 logged('First frame: Settings;', timeout=120)
                 send(vk.VK_ESCAPE)
                 logged('First frame: MainMenu;', count=2, timeout=120)
