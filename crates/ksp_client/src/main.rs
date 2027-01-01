@@ -259,6 +259,8 @@ struct LoadedScene {
     settings_cancel: Option<i64>,
     settings_apply: Option<i64>,
     settings_accept: Option<i64>,
+    settings_revert: Option<i64>,
+    reset_dialog: Option<settings_scene::ResetDialog>,
 }
 
 struct MenuButton {
@@ -746,6 +748,7 @@ impl LoadedScene {
             None
         };
         let mut menu = None;
+        let mut reset_dialog = None;
         let assets = load_stage(proxy, &format!("{name} scene collection"), || {
             match phase {
                 Phase::Editor => return editor_scene::collect_editor_assets(&scene, index),
@@ -762,6 +765,7 @@ impl LoadedScene {
                     })
                 {
                     graph.set_active(screen.file_id, true)?;
+                    reset_dialog = settings_scene::prepare_dialog(scene, index, graph);
                 }
                 if let Some((_, root)) = &recovered {
                     menu = Some(menu::Menu::read(root, scene, graph)?);
@@ -963,6 +967,12 @@ impl LoadedScene {
             settings_cancel,
             settings_apply,
             settings_accept,
+            settings_revert: if phase == Phase::Settings {
+                settings_scene::revert_button(&scene, index)
+            } else {
+                None
+            },
+            reset_dialog,
         })
     }
 }
@@ -1057,6 +1067,8 @@ struct App {
     images: Vec<OverlayImage>,
     hits: Vec<(OverlayRect, usize)>,
     settings_focus: Option<usize>,
+    reset_open: bool,
+    draft_fullscreen: bool,
     shift_down: bool,
     pointer: Option<[f32; 2]>,
     pressed: Option<usize>,
@@ -1089,6 +1101,40 @@ impl App {
         self.settings_focus = Some(order[next].1);
     }
 
+    fn show_reset(&mut self, open: bool) {
+        let Some(scene) = &self.scene else { return };
+        let Some(dialog) = &scene.reset_dialog else {
+            return;
+        };
+        let target = if open { dialog.dismiss } else { dialog.open };
+        self.settings_focus = scene.canvas.elements.iter().position(|e| e.id == target);
+        self.reset_open = open;
+        self.hits.clear();
+        self.pressed = None;
+        self.status_message = None;
+    }
+
+    fn apply_display(&mut self, fullscreen: bool, leave: bool) {
+        if let Err(e) =
+            settings_scene::save_fullscreen(&settings_scene::settings_data_path(), fullscreen)
+        {
+            self.status_message = Some(format!("Save failed: {e}"));
+            return;
+        }
+        self.draft_fullscreen = fullscreen;
+        if let Some(window) = &self.window
+            && window.fullscreen().is_some() != fullscreen
+        {
+            window
+                .set_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+        }
+        if leave {
+            self.return_to_menu();
+        } else {
+            self.status_message = Some("Display settings saved.".into());
+        }
+    }
+
     fn activate_canvas_button(&mut self, index: usize) {
         let Some(scene) = &self.scene else { return };
         let Some(element) = scene.canvas.elements.get(index) else {
@@ -1097,15 +1143,31 @@ impl App {
         let canvas::Graphic::Button { target, method, .. } = &element.graphic else {
             return;
         };
+        if let Some(dialog) = &scene.reset_dialog {
+            if self.reset_open {
+                if element.id == dialog.dismiss {
+                    self.show_reset(false);
+                } else if element.id == dialog.confirm {
+                    self.apply_display(false, true);
+                }
+                return;
+            }
+            if element.id == dialog.open {
+                self.show_reset(true);
+                return;
+            }
+        }
         let accept = scene.settings_accept == Some(element.id);
         if scene.settings_cancel == Some(element.id) {
             self.return_to_menu();
         } else if accept || scene.settings_apply == Some(element.id) {
-            match settings_scene::persist_settings_preference() {
-                Ok(()) if accept => self.return_to_menu(),
-                Ok(()) => self.status_message = Some("No settings were changed.".into()),
-                Err(err) => self.status_message = Some(format!("Failed to save settings: {err}")),
-            }
+            self.apply_display(self.draft_fullscreen, accept);
+        } else if scene.settings_revert == Some(element.id) {
+            self.draft_fullscreen = self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen().is_some());
+            self.status_message = Some("Pending changes discarded.".into());
         } else {
             self.status_message = Some(
                 if self.phase == Phase::Settings {
@@ -1195,6 +1257,7 @@ impl App {
 
 fn build_ui(
     scene: &LoadedScene,
+    reset_open: bool,
     size: [f32; 2],
     textures: &UiTextures,
     images: &mut Vec<OverlayImage>,
@@ -1208,6 +1271,13 @@ fn build_ui(
         return;
     }
     for (index, element) in scene.canvas.elements.iter().enumerate() {
+        let popup = scene
+            .reset_dialog
+            .as_ref()
+            .is_some_and(|d| d.elements.contains(&element.id));
+        if popup && !reset_open {
+            continue;
+        }
         let bounds = scene
             .loading
             .as_ref()
@@ -1274,7 +1344,9 @@ fn build_ui(
                 }
             }
             Graphic::Button { label, .. } => {
-                hits.push((bounds, index));
+                if popup == reset_open {
+                    hits.push((bounds, index));
+                }
                 if bounds.width > 0.0
                     && bounds.height > 0.0
                     && !label.is_empty()
@@ -1477,7 +1549,13 @@ impl ApplicationHandler<LoadEvent> for App {
         if self.window.is_some() {
             return;
         }
+        let fullscreen = settings_scene::fullscreen_at(&settings_scene::settings_data_path())
+            .unwrap_or_else(|e| {
+                eprintln!("Settings: {e}");
+                false
+            });
         let attributes = Window::default_attributes()
+            .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
             .with_title(WINDOW_TITLE)
             .with_window_icon(load_window_icon());
         let window = match event_loop.create_window(attributes) {
@@ -1560,7 +1638,12 @@ impl ApplicationHandler<LoadEvent> for App {
                     && event.logical_key
                         == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
             {
-                if !self.navigation_pending && self.status_message.take().is_none() {
+                if event.repeat {
+                    return;
+                }
+                if self.reset_open && !self.navigation_pending {
+                    self.show_reset(false);
+                } else if !self.navigation_pending && self.status_message.take().is_none() {
                     self.return_to_menu();
                 }
             }
@@ -1579,6 +1662,10 @@ impl ApplicationHandler<LoadEvent> for App {
             {
                 use winit::keyboard::{Key::Named, NamedKey::*};
                 match event.logical_key {
+                    Named(F11) if !event.repeat && !self.reset_open => {
+                        self.draft_fullscreen = !self.draft_fullscreen;
+                        self.status_message = None;
+                    }
                     Named(Tab) => self.move_settings_focus(self.shift_down),
                     Named(ArrowUp) => self.move_settings_focus(true),
                     Named(ArrowDown) => self.move_settings_focus(false),
@@ -1852,6 +1939,7 @@ impl ApplicationHandler<LoadEvent> for App {
                     }
                     build_ui(
                         scene,
+                        self.reset_open,
                         [size.width as f32, size.height as f32],
                         &self.ui_textures,
                         &mut self.images,
@@ -1892,7 +1980,13 @@ impl ApplicationHandler<LoadEvent> for App {
                             }
                         }
                     }
-                    if let Some(message) = self.status_message.as_deref()
+                    let display_hint = (self.phase == Phase::Settings && !self.reset_open)
+                        .then_some(if self.draft_fullscreen {
+                            "F11: Fullscreen | Apply or OK to save"
+                        } else {
+                            "F11: Windowed | Apply or OK to save"
+                        });
+                    if let Some(message) = self.status_message.as_deref().or(display_hint)
                         && let Some(font) = scene.canvas.fonts.first()
                         && let Some(&texture) = self.ui_textures.fonts.first()
                     {
@@ -2060,6 +2154,11 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
                 self.images = Vec::with_capacity(images);
                 self.hits = Vec::with_capacity(buttons);
+                self.reset_open = false;
+                self.draft_fullscreen = self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.fullscreen().is_some());
                 self.settings_focus = None;
                 self.pressed = None;
                 let _ = phase; // scene diagnostics flow through LoadEvent, not stderr
@@ -2164,27 +2263,39 @@ mod tests {
             std::fs::read_to_string(assets.join("_Scenes").join(Phase::Settings.file())).unwrap();
         let source = Scene::from_documents(unity::parse(&yaml).unwrap()).unwrap();
         let scene = settings_scene::expand_settings_scene(&source, &index).unwrap();
+        let mut dialog = None;
         let assets = SceneAssets::try_collect(&scene, &index, |scene, graph| {
             let screen = scene
                 .documents()
                 .iter()
                 .find(|doc| doc.data["GameObject"]["m_Name"].as_str() == Some("Screen"))
                 .unwrap();
-            graph.set_active(screen.file_id, true)
+            graph.set_active(screen.file_id, true)?;
+            dialog = settings_scene::prepare_dialog(scene, &index, graph);
+            Ok(())
         })
         .unwrap();
         let cancel = settings_scene::cancel_button(&assets.documents, &index).unwrap();
         let apply = settings_scene::apply_button(&assets.documents, &index).unwrap();
         let accept = settings_scene::accept_button(&assets.documents, &index).unwrap();
+        let dialog = dialog.expect("missing Reset dialog");
+        let revert = settings_scene::revert_button(&assets.documents, &index).unwrap();
         let canvas = canvas::Canvas::collect(&assets, &index);
         for (w, h) in [(800., 600.), (1920., 1080.)] {
             let mut app = App::default();
+            let mut modal = Vec::new();
             for (i, element) in canvas.elements.iter().enumerate() {
                 if matches!(element.graphic, canvas::Graphic::Button { .. }) {
+                    if dialog.elements.contains(&element.id) {
+                        modal.push(element.id);
+                        continue;
+                    }
                     app.hits.push((element.rect(w, h), i));
                 }
             }
             assert_eq!(app.hits.len(), 5);
+            assert_eq!(modal.len(), 2);
+            assert!(modal.contains(&dialog.dismiss) && modal.contains(&dialog.confirm));
             let mut visited = std::collections::HashSet::new();
             for _ in 0..5 {
                 app.move_settings_focus(false);
@@ -2195,7 +2306,7 @@ mod tests {
                 assert!(visited.insert(canvas.elements[i].id));
             }
             assert!(
-                [accept, apply, cancel]
+                [accept, apply, cancel, revert, dialog.open]
                     .iter()
                     .all(|id| visited.contains(id))
             );

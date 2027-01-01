@@ -99,6 +99,27 @@ fn settings_recovery_preserves_ownership_and_remaps_local_references() {
     );
     assert!(expanded.resolve_local(setup).is_none());
     let cancel = settings_scene::cancel_button(&expanded, &index).unwrap();
+    let mut graph = assets.graph;
+    let dialog = settings_scene::prepare_dialog(&expanded, &index, &mut graph).unwrap();
+    assert_eq!(
+        controller["buttonReset"]["fileID"].as_i64(),
+        Some(dialog.open)
+    );
+    assert_eq!(
+        controller["buttonRevert"]["fileID"].as_i64(),
+        settings_scene::revert_button(&expanded, &index)
+    );
+    assert!(!dialog.elements.contains(&dialog.open));
+    for id in [dialog.dismiss, dialog.confirm] {
+        assert!(dialog.elements.contains(&id));
+        assert!(
+            assets
+                .ui
+                .components
+                .iter()
+                .any(|c| c.file_id == id && c.kind == ComponentKind::Button)
+        );
+    }
     assert!(assets.ui.components.iter().any(|component| component.file_id == cancel && component.kind == ComponentKind::Button));
     assert_eq!(controller["buttonCancel"]["fileID"].as_i64(), Some(cancel));
     for field in [

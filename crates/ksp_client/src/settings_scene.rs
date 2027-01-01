@@ -364,10 +364,8 @@ fn english_label(token: &str) -> &str {
         "#autoLOC_900735" => "Revert",
         "#autoLOC_190768" | "#autoLOC_900535" => "Cancel",
         "#autoLOC_900738" => "Reset",
-        "#autoLOC_900736" => "Reset Game Settings",
-        "#autoLOC_900737" => {
-            "Reset all game settings to their defaults and return to the main menu?"
-        }
+        "#autoLOC_900736" => "Reset Display Mode",
+        "#autoLOC_900737" => "Switch to windowed mode and return to the main menu?",
         _ => token,
     }
 }
@@ -485,11 +483,15 @@ fn apply_overlay(prefab: &Scene, data: &Yaml, report: &Yaml) -> Result<String, S
 
 /// Resolve after expansion so the ID matches the Button in the live canvas.
 pub fn cancel_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    screen_button(scene, index, "buttonCancel")
+}
+
+fn screen_button(scene: &Scene, index: &GuidIndex, field: &str) -> Option<i64> {
     let controller = scene.documents().iter().find(|doc| {
         script_is(doc, index, "SettingsScreen")
             && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
     })?;
-    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonCancel"])?;
+    let button = scene.resolve_local(&controller.data["MonoBehaviour"][field])?;
     let raw = &button.data["MonoBehaviour"];
     (button.class_id == 114
         && raw["m_Enabled"].as_i64() != Some(0)
@@ -501,60 +503,118 @@ pub fn cancel_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
 /// Resolve after expansion so the ID matches the Button in the live canvas.
 #[allow(dead_code)]
 pub fn apply_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
-    let controller = scene.documents().iter().find(|doc| {
-        script_is(doc, index, "SettingsScreen")
-            && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
-    })?;
-    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonApply"])?;
-    let raw = &button.data["MonoBehaviour"];
-    (button.class_id == 114
-        && raw["m_Enabled"].as_i64() != Some(0)
-        && raw["m_Interactable"].as_i64() != Some(0)
-        && raw["m_Interactable"].as_bool() != Some(false))
-    .then_some(button.file_id)
+    screen_button(scene, index, "buttonApply")
 }
 
 /// Resolve after expansion so the ID matches the Button in the live canvas.
 #[allow(dead_code)]
 pub fn accept_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    screen_button(scene, index, "buttonAccept")
+}
+
+pub struct ResetDialog {
+    pub open: i64,
+    pub confirm: i64,
+    pub dismiss: i64,
+    pub elements: std::collections::HashSet<i64>,
+}
+
+// Collect the inactive popup once so texture and font handles survive modal transitions.
+pub fn prepare_dialog(
+    scene: &Scene,
+    index: &GuidIndex,
+    graph: &mut ksp_assets::scene_graph::SceneGraph,
+) -> Option<ResetDialog> {
     let controller = scene.documents().iter().find(|doc| {
         script_is(doc, index, "SettingsScreen")
             && doc.data["MonoBehaviour"]["m_Enabled"].as_i64() != Some(0)
     })?;
-    let button = scene.resolve_local(&controller.data["MonoBehaviour"]["buttonAccept"])?;
-    let raw = &button.data["MonoBehaviour"];
-    (button.class_id == 114
-        && raw["m_Enabled"].as_i64() != Some(0)
-        && raw["m_Interactable"].as_i64() != Some(0)
-        && raw["m_Interactable"].as_bool() != Some(false))
-    .then_some(button.file_id)
-}
-
-/// Persist a single user preference setting to the KSP_SETTINGS_DATA recovery
-/// overlay. Creates the file (and parent directories) when missing; otherwise
-/// preserves existing content and only updates the preference field.
-#[allow(dead_code)]
-pub fn persist_settings_preference() -> Result<(), String> {
-    persist_preference_at(&settings_data_path())
-}
-
-fn persist_preference_at(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create settings directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            "schemaVersion: 1\nscreenGuid: f0472126a25c0984fad047189efa0bdf\ncomponents: {}\n"
-                .into()
+    let popup = scene.resolve_local(&controller.data["MonoBehaviour"]["popUpReset"])?;
+    let root = graph
+        .nodes
+        .iter()
+        .find(|n| n.game_object_id == popup.file_id)?;
+    let mut transforms = std::collections::HashSet::from([root.transform_id]);
+    loop {
+        let count = transforms.len();
+        for n in &graph.nodes {
+            if n.parent.is_some_and(|p| transforms.contains(&p)) {
+                transforms.insert(n.transform_id);
+            }
         }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        if count == transforms.len() {
+            break;
+        }
+    }
+    let owners: std::collections::HashSet<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| transforms.contains(&n.transform_id))
+        .map(|n| n.game_object_id)
+        .collect();
+    let mut elements = std::collections::HashSet::new();
+    let mut actions = [None; 2];
+    for doc in scene.documents() {
+        let raw = &doc.data["MonoBehaviour"];
+        if !raw["m_GameObject"]["fileID"]
+            .as_i64()
+            .is_some_and(|id| owners.contains(&id))
+        {
+            continue;
+        }
+        elements.insert(doc.file_id);
+        for call in raw["m_OnClick"]["m_PersistentCalls"]["m_Calls"]
+            .as_vec()
+            .into_iter()
+            .flatten()
+        {
+            if call["m_MethodName"].as_str() == Some("CloseResetPopUp")
+                && call["m_Mode"].as_i64() == Some(6)
+                && call["m_CallState"].as_i64().is_some_and(|s| s > 0)
+                && scene.resolve_local(&call["m_Target"])?.file_id == controller.file_id
+            {
+                let arg = call["m_Arguments"]["m_BoolArgument"].as_i64()?;
+                if actions
+                    .get_mut(usize::try_from(arg).ok()?)?
+                    .replace(doc.file_id)
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let dialog = ResetDialog {
+        open: screen_button(scene, index, "buttonReset")?,
+        confirm: actions[1]?,
+        dismiss: actions[0]?,
+        elements,
     };
+    if dialog.confirm == dialog.dismiss {
+        return None;
+    }
+    graph.set_active(popup.file_id, true).ok()?;
+    Some(dialog)
+}
+
+pub fn revert_button(scene: &Scene, index: &GuidIndex) -> Option<i64> {
+    screen_button(scene, index, "buttonRevert")
+}
+
+pub fn fullscreen_at(path: &Path) -> Result<bool, String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    let doc = preference_document(path)?;
+    match &doc["clientFullscreen"] {
+        Yaml::BadValue => Ok(false),
+        Yaml::Boolean(value) => Ok(*value),
+        _ => Err("Invalid clientFullscreen value".into()),
+    }
+}
+
+fn preference_document(path: &Path) -> Result<Yaml, String> {
+    let content = read_asset(path).map_err(|e| e.to_string())?;
     let mut docs =
         YamlLoader::load_from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
     if docs.len() != 1
@@ -564,15 +624,20 @@ fn persist_preference_at(path: &Path) -> Result<(), String> {
     {
         return Err(format!("{}: invalid Settings overlay", path.display()));
     }
-    if !docs[0]["preference"].is_badvalue() {
+    Ok(docs.remove(0))
+}
+
+pub fn save_fullscreen(path: &Path, fullscreen: bool) -> Result<(), String> {
+    let mut doc = preference_document(path)?;
+    if doc["clientFullscreen"].as_bool() == Some(fullscreen) {
         return Ok(());
     }
-    let root = docs[0].as_mut_hash().ok_or("invalid Settings root")?;
+    let root = doc.as_mut_hash().ok_or("invalid Settings root")?;
     root.insert(
-        Yaml::String("preference".into()),
-        Yaml::String("default".into()),
+        Yaml::String("clientFullscreen".into()),
+        Yaml::Boolean(fullscreen),
     );
-    write_overlay(path, &docs[0]).map_err(|e| e.to_string())
+    write_overlay(path, &doc).map_err(|e| e.to_string())
 }
 
 /// Expand the serialized Settings canvas before `SceneAssets::try_collect`.
@@ -696,14 +761,17 @@ mod tests {
         let path = std::env::temp_dir().join(format!("settings-save-{}.json", std::process::id()));
         let source = r#"{"schemaVersion":1,"screenGuid":"current","components":{"123":{"screenGuid":"nested","preference":"custom"}}}"#;
         std::fs::write(&path, source).unwrap();
-        persist_preference_at(&path).unwrap();
+        assert!(!fullscreen_at(&path).unwrap());
+        save_fullscreen(&path, true).unwrap();
+        assert!(fullscreen_at(&path).unwrap());
         let saved = yaml(&read_asset(&path).unwrap());
         assert_eq!(saved["screenGuid"].as_str(), Some("current"));
         assert_eq!(saved["components"], yaml(source)["components"]);
-        assert_eq!(saved["preference"].as_str(), Some("default"));
+        save_fullscreen(&path, false).unwrap();
+        assert!(!fullscreen_at(&path).unwrap());
         for invalid in ["{", "schemaVersion: 2\nscreenGuid: current\ncomponents: {}"] {
             std::fs::write(&path, invalid).unwrap();
-            assert!(persist_preference_at(&path).is_err());
+            assert!(save_fullscreen(&path, true).is_err());
             assert_eq!(read_asset(&path).unwrap(), invalid);
         }
         std::fs::remove_file(path).unwrap();
