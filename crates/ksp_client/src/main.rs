@@ -1074,6 +1074,7 @@ struct App {
     pointer: Option<[f32; 2]>,
     pressed: Option<usize>,
     menu_pressed: Option<usize>,
+    trace_menu_hits: bool,
     navigation_pending: bool,
     proxy: Option<EventLoopProxy<LoadEvent>>,
     loading_continue: Option<std::sync::mpsc::SyncSender<()>>,
@@ -1682,7 +1683,15 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = Some([position.x as f32, position.y as f32])
+                self.pointer = Some([position.x as f32, position.y as f32]);
+                if self.trace_menu_hits
+                    && self.scene_presented
+                    && !self.navigation_pending
+                    && let Some(i) = self.menu_hit()
+                    && let Some(button) = self.scene.as_ref().and_then(|s| s.menu_buttons.get(i))
+                {
+                    eprintln!("Menu hit: {} at {},{}", button.name, position.x, position.y);
+                }
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
                 self.pointer = None;
@@ -2905,6 +2914,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pass, so the window keeps repainting while the loop stays in the default
     // `ControlFlow::Wait` — the CPU idles between frames instead of spinning.
     let mut app = App {
+        trace_menu_hits: std::env::var_os("KSP_TRACE_MENU_HITS").is_some(),
         proxy: Some(app_proxy),
         loading_continue: Some(loading_ready),
         ..App::default()

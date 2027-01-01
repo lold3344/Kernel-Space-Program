@@ -3,6 +3,7 @@
 Run after cargo build -p ksp_client. Only the test windows receive keyboard messages.
 """
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -54,9 +55,34 @@ def press(hwnd, pid, *keys):
         gui.PostMessage(hwnd, vk.WM_KEYUP, key, bits | 0xc0000000)
 
 
+def click_settings(process, hwnd, log):
+    # Search the animated menu using pointer hit feedback, without moving the desktop cursor.
+    _, _, width, height = gui.GetClientRect(hwnd)
+    step = max(6, height // 50)
+    with log.open(encoding='utf-8', errors='replace') as stream:
+        stream.seek(0, 2)
+        for _ in range(4):
+            for y in range(step, height, step):
+                if window_for(process.pid) != hwnd:
+                    raise RuntimeError('Client window changed')
+                for x in range(step, width, step * 2):
+                    gui.SendMessageTimeout(hwnd, vk.WM_MOUSEMOVE, 0, x | (y << 16), 2, 2000)
+                hits = re.findall(r'Menu hit: Settings at (\d+),(\d+)', stream.read())
+                if hits:
+                    x, y = map(int, hits[len(hits) // 2])
+                    point = x | (y << 16)
+                    gui.PostMessage(hwnd, vk.WM_MOUSEMOVE, 0, point)
+                    gui.PostMessage(hwnd, vk.WM_LBUTTONDOWN, vk.MK_LBUTTON, point)
+                    gui.PostMessage(hwnd, vk.WM_LBUTTONUP, 0, point)
+                    return
+    raise RuntimeError('Settings was not reachable in the menu')
+
+
 def run(exe, path, action, expected):
     log = path.with_name(action + '.log')
     env = dict(os.environ, KSP_SETTINGS_DATA=str(path), KSP_START_SCENE='kspsettings.unity')
+    if action == 'menu':
+        env.update(KSP_START_SCENE='kspMainMenu.unity', KSP_TRACE_MENU_HITS='1')
     with log.open('wb') as stderr:
         process = subprocess.Popen([exe], env=env, stderr=stderr)
         try:
@@ -67,6 +93,15 @@ def run(exe, path, action, expected):
             def send(*keys):
                 press(hwnd, process.pid, *keys)
 
+            if action == 'menu':
+                logged('First frame: MainMenu;', timeout=120)
+                hwnd = window_for(process.pid)
+                click_settings(process, hwnd, log)
+                logged('First frame: Settings;', timeout=120)
+                send(vk.VK_ESCAPE)
+                logged('First frame: MainMenu;', count=2, timeout=120)
+                print('MainMenu -> Settings -> MainMenu passed')
+                return
             logged('First frame: Settings;', timeout=120)
             hwnd = window_for(process.pid)
             if fullscreen(hwnd) != expected:
@@ -133,7 +168,7 @@ def main():
         actions = [('apply', mode), ('ok', not mode), ('revert', mode), ('cancel', mode)]
         if not mode:
             actions.append(('apply', False))
-        for action, expected in actions + [('reset', True), ('verify', False)]:
+        for action, expected in actions + [('reset', True), ('verify', False), ('menu', False)]:
             run(exe, path, action, expected)
             if yaml.safe_load(path.read_text(encoding='utf-8'))['components'] != initial['components']:
                 raise RuntimeError('Recovery components changed')
