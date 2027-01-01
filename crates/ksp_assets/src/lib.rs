@@ -9,6 +9,7 @@ pub mod material;
 pub mod mesh;
 pub mod part_catalogue;
 pub mod prefab;
+pub mod saves;
 pub mod scene_graph;
 pub mod scene_meshes;
 pub mod space_center;

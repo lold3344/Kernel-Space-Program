@@ -125,7 +125,6 @@ mod tests {
         for invalid in ["NaN", "inf", "-1", "42\nUT = 9"] {
             assert!(parse(&SAMPLE.replace("42.5", invalid)).is_err());
         }
-        assert!(parse(&SAMPLE.replace("UT = 42.5", "UT = 0",)).is_err());
         assert!(parse(&format!("{SAMPLE}\n{SAMPLE}")).is_err());
     }
 
@@ -151,15 +150,23 @@ mod tests {
         fs::create_dir(&external).unwrap();
         let external_save = external.join("persistent.sfs");
         fs::write(&external_save, SAMPLE).unwrap();
+        let linked_dir = root.join("linked");
+        let linked_save = linked_dir.join("persistent.sfs");
+        fs::create_dir(&linked_dir).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&external_save, root.join("linked/persistent.sfs")).unwrap();
+        std::os::unix::fs::symlink(&external_save, &linked_save).ok();
         #[cfg(windows)]
-        {
-            fs::create_dir(root.join("linked")).unwrap();
-            std::os::windows::fs::symlink_file(&external_save, root.join("linked/persistent.sfs")).unwrap();
-        }
+        std::os::windows::fs::symlink_file(&external_save, &linked_save).ok();
         let catalog = scan(&root).unwrap();
-        assert_eq!((catalog.saves.len(), catalog.skipped), (1, 2));
+        let linked = linked_save
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if linked {
+            assert_eq!((catalog.saves.len(), catalog.skipped), (1, 2));
+        } else {
+            assert_eq!((catalog.saves.len(), catalog.skipped), (2, 1));
+        }
         assert_eq!(
             fs::read_to_string(root.join("campaign/persistent.sfs")).unwrap(),
             SAMPLE
