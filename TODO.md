@@ -4,6 +4,8 @@ Current status based on the KSP Technical Audit Report, Parts 1–3. This is the
 
 ## Part 1 status
 
+Settings keyboard navigation: Tab/Shift+Tab and Up/Down cycle through the active buttons, Enter/Space activate the selection. The external scene test verifies all five focus targets against pointer hits at 800x600 and 1920x1080. The rendered outline still needs visual review.
+
 Use English only for the client UI. Add language selection and other translations when porting the full Settings screen.
 
 - **G0 — Reported addressed.** Workspace checks passed on 2026-12-29; external-input probes were run against installed KSP data on 2026-12-31 and passed (358 stock part definitions, Jumping Flea and Kerbal 1 assembly verified).

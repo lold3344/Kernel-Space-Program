@@ -1056,6 +1056,8 @@ struct App {
     ui_textures: UiTextures,
     images: Vec<OverlayImage>,
     hits: Vec<(OverlayRect, usize)>,
+    settings_focus: Option<usize>,
+    shift_down: bool,
     pointer: Option<[f32; 2]>,
     pressed: Option<usize>,
     menu_pressed: Option<usize>,
@@ -1066,6 +1068,60 @@ struct App {
 }
 
 impl App {
+    fn move_settings_focus(&mut self, backwards: bool) {
+        let n = self.hits.len();
+        if n == 0 {
+            self.settings_focus = None;
+            return;
+        }
+        // Keep draw order intact for pointer hit testing.
+        let mut order = self.hits.clone();
+        order.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let current = order
+            .iter()
+            .position(|(_, i)| Some(*i) == self.settings_focus);
+        let next = match (current, backwards) {
+            (Some(i), true) => (i + n - 1) % n,
+            (Some(i), false) => (i + 1) % n,
+            (None, true) => n - 1,
+            (None, false) => 0,
+        };
+        self.settings_focus = Some(order[next].1);
+    }
+
+    fn activate_canvas_button(&mut self, index: usize) {
+        let Some(scene) = &self.scene else { return };
+        let Some(element) = scene.canvas.elements.get(index) else {
+            return;
+        };
+        let canvas::Graphic::Button { target, method, .. } = &element.graphic else {
+            return;
+        };
+        let accept = scene.settings_accept == Some(element.id);
+        if scene.settings_cancel == Some(element.id) {
+            self.return_to_menu();
+        } else if accept || scene.settings_apply == Some(element.id) {
+            match settings_scene::persist_settings_preference() {
+                Ok(()) if accept => self.return_to_menu(),
+                Ok(()) => self.status_message = Some("No settings were changed.".into()),
+                Err(err) => self.status_message = Some(format!("Failed to save settings: {err}")),
+            }
+        } else {
+            self.status_message = Some(
+                if self.phase == Phase::Settings {
+                    "Settings editing is unavailable. No changes were made."
+                } else {
+                    "This control is unavailable in this client build."
+                }
+                .into(),
+            );
+            eprintln!(
+                "Canvas Button {} clicked: unsupported callback (target={target:?}, method={method:?})",
+                element.id
+            );
+        }
+    }
+
     fn hit(&self) -> Option<usize> {
         let point = self.pointer?;
         self.hits
@@ -1508,6 +1564,34 @@ impl ApplicationHandler<LoadEvent> for App {
                     self.return_to_menu();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift_down = modifiers.state().shift_key()
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if self.phase == Phase::Settings
+                && self.scene_presented
+                && !self.navigation_pending
+                && event.state.is_pressed()
+                && self.pressed.is_none() =>
+            {
+                use winit::keyboard::{Key::Named, NamedKey::*};
+                match event.logical_key {
+                    Named(Tab) => self.move_settings_focus(self.shift_down),
+                    Named(ArrowUp) => self.move_settings_focus(true),
+                    Named(ArrowDown) => self.move_settings_focus(false),
+                    Named(Enter | Space) if !event.repeat => {
+                        if let Some(i) = self.settings_focus
+                            && self.hits.iter().any(|(_, id)| *id == i)
+                        {
+                            self.activate_canvas_button(i);
+                        }
+                    }
+                    _ => (),
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some([position.x as f32, position.y as f32])
             }
@@ -1526,6 +1610,9 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
                 let hit = self.hit();
                 if state.is_pressed() {
+                    if self.phase == Phase::Settings && hit.is_some() {
+                        self.settings_focus = hit;
+                    }
                     self.status_message = None;
                     self.menu_pressed = self.menu_hit();
                     self.pressed = if self.menu_pressed.is_none() {
@@ -1581,47 +1668,8 @@ impl ApplicationHandler<LoadEvent> for App {
                     }
                 } else if let Some(index) = self.pressed.take()
                     && hit == Some(index)
-                    && let Some(scene) = &self.scene
-                    && let Some(element) = scene.canvas.elements.get(index)
-                    && let canvas::Graphic::Button { target, method, .. } = &element.graphic
                 {
-                    if scene.settings_cancel == Some(element.id) {
-                        self.return_to_menu();
-                    } else if scene.settings_apply == Some(element.id) {
-                        match settings_scene::persist_settings_preference() {
-                            Ok(()) => {
-                                self.status_message = Some("Settings applied and saved.".into());
-                            }
-                            Err(err) => {
-                                self.status_message =
-                                    Some(format!("Failed to save settings: {err}"));
-                            }
-                        }
-                    } else if scene.settings_accept == Some(element.id) {
-                        match settings_scene::persist_settings_preference() {
-                            Ok(()) => {
-                                self.status_message = Some("Settings accepted and saved.".into());
-                                self.return_to_menu();
-                            }
-                            Err(err) => {
-                                self.status_message =
-                                    Some(format!("Failed to save settings: {err}"));
-                            }
-                        }
-                    } else {
-                        self.status_message = Some(
-                            if self.phase == Phase::Settings {
-                                "Settings editing is unavailable. No changes were made."
-                            } else {
-                                "This control is unavailable in this client build."
-                            }
-                            .into(),
-                        );
-                        eprintln!(
-                            "Canvas Button {} clicked: unsupported callback (target={target:?}, method={method:?})",
-                            element.id
-                        );
-                    }
+                    self.activate_canvas_button(index);
                 }
             }
             WindowEvent::Resized(_) => {
@@ -1809,6 +1857,41 @@ impl ApplicationHandler<LoadEvent> for App {
                         &mut self.images,
                         &mut self.hits,
                     );
+                    if self.phase == Phase::Settings && !self.navigation_pending {
+                        let focused = self
+                            .hits
+                            .iter()
+                            .find(|(_, i)| Some(*i) == self.settings_focus)
+                            .or_else(|| {
+                                self.hits.iter().min_by(|(a, _), (b, _)| {
+                                    a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+                                })
+                            });
+                        self.settings_focus = focused.map(|(_, i)| *i);
+                        if let Some(&(r, _)) = focused
+                            && let Some(font) = scene.canvas.fonts.first()
+                            && let Some(&texture) = self.ui_textures.fonts.first()
+                        {
+                            for (x, y, width, height) in [
+                                (r.x, r.y, r.width, 2.),
+                                (r.x, r.y + r.height - 2., r.width, 2.),
+                                (r.x, r.y, 2., r.height),
+                                (r.x + r.width - 2., r.y, 2., r.height),
+                            ] {
+                                self.images.push(OverlayImage {
+                                    texture,
+                                    uv: font.solid_uv(),
+                                    rect: OverlayRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        color: [1., 0.8, 0.2, 1.],
+                                    },
+                                });
+                            }
+                        }
+                    }
                     if let Some(message) = self.status_message.as_deref()
                         && let Some(font) = scene.canvas.fonts.first()
                         && let Some(&texture) = self.ui_textures.fonts.first()
@@ -1977,6 +2060,7 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
                 self.images = Vec::with_capacity(images);
                 self.hits = Vec::with_capacity(buttons);
+                self.settings_focus = None;
                 self.pressed = None;
                 let _ = phase; // scene diagnostics flow through LoadEvent, not stderr
                 self.opaque = (0..scene.cameras.len())
@@ -2090,6 +2174,8 @@ mod tests {
         })
         .unwrap();
         let cancel = settings_scene::cancel_button(&assets.documents, &index).unwrap();
+        let apply = settings_scene::apply_button(&assets.documents, &index).unwrap();
+        let accept = settings_scene::accept_button(&assets.documents, &index).unwrap();
         let canvas = canvas::Canvas::collect(&assets, &index);
         for (w, h) in [(800., 600.), (1920., 1080.)] {
             let mut app = App::default();
@@ -2099,6 +2185,24 @@ mod tests {
                 }
             }
             assert_eq!(app.hits.len(), 5);
+            let mut visited = std::collections::HashSet::new();
+            for _ in 0..5 {
+                app.move_settings_focus(false);
+                let i = app.settings_focus.unwrap();
+                let r = canvas.elements[i].rect(w, h);
+                app.pointer = Some([r.x + r.width / 2., r.y + r.height / 2.]);
+                assert_eq!(app.hit(), Some(i));
+                assert!(visited.insert(canvas.elements[i].id));
+            }
+            assert!(
+                [accept, apply, cancel]
+                    .iter()
+                    .all(|id| visited.contains(id))
+            );
+            let last = app.settings_focus;
+            app.move_settings_focus(false);
+            app.move_settings_focus(true);
+            assert_eq!(app.settings_focus, last);
             app.pointer = Some([55., h - 82.]);
             assert_eq!(canvas.elements[app.hit().unwrap()].id, cancel);
             app.pointer = Some([55., h - 64.]);
