@@ -70,4 +70,5 @@ Date: 2026-12-30.
 - `Save` carries profile stats parsed from `persistent.sfs` and `.loadmeta`: funds, science, reputation, ongoing contracts, vessel count (excluding Flag and DeployedSciencePart), and `last_write` captured from file metadata during scan.
 - Version compatibility follows the original `KSPUtil.CheckVersion(kspVersion, 0, 21, 0)` rule for the installed KSP 1.12.5; incompatible saves are a warning path, not a hard block. Empty or malformed versions are incompatible.
 - Continue Game browser displays profile stats and the last write time per slot. The screen stays read-only: no `.loadmeta` files are written and real `persistent.sfs` files remain byte-identical.
+- Collapsed nested conditional blocks in `saves.rs` to satisfy strict clippy rules.
 - Workspace checks passed: `cargo check --workspace`, `cargo test --workspace` (99 passed in `ksp_assets`, 100 passed in `ksp_client`, ignored external probes unchanged).
