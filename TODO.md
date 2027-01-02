@@ -63,3 +63,11 @@ Date: 2026-12-30.
 ### 2027-01-01 — runtime log follow-up
 
 - At 08:38 +10:00, initial workspace checks (`cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo fmt --all -- --check`, `git diff --check`) passed. The user's runtime log showed Settings failing before the overlay could be updated by Apply/Accept: the external Settings overlay has `schemaVersion: 1` but a `screenGuid` different from the one expected by the Settings spawner. Added schema-1 GUID migration at overlay read time, preserving the other serialized fields; a regression test covers the JSON recovery-file format. Final workspace checks passed with 421 tests passed and 22 ignored. Space Center has no active mesh instances or serialized Camera in the 53-document scene; runtime PQS/FlightCamera integration remains open.
+
+### 2027-01-02 — Continue Game save catalog
+
+- Save catalog scan now reproduces the original `OrderByAlphaNumeric` campaign ordering via `alpha_numeric::order_by_alpha_numeric` with `icu_collator` invariant-culture comparison, and parses `persistent.loadmeta` sidecars for campaign metadata.
+- `Save` carries profile stats parsed from `persistent.sfs` and `.loadmeta`: funds, science, reputation, ongoing contracts, vessel count (excluding Flag and DeployedSciencePart), and `last_write` captured from file metadata during scan.
+- Version compatibility follows the original `KSPUtil.CheckVersion(kspVersion, 0, 21, 0)` rule for the installed KSP 1.12.5; incompatible saves are a warning path, not a hard block. Empty or malformed versions are incompatible.
+- Continue Game browser displays profile stats and the last write time per slot. The screen stays read-only: no `.loadmeta` files are written and real `persistent.sfs` files remain byte-identical.
+- Workspace checks passed: `cargo check --workspace`, `cargo test --workspace` (99 passed in `ksp_assets`, 100 passed in `ksp_client`, ignored external probes unchanged).
