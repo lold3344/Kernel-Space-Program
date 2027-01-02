@@ -9,3 +9,4 @@ workspace = true
 [dependencies]
 yaml-rust2 = "0.13"
 png = "0.17"
+icu_collator = "2.4.1"
