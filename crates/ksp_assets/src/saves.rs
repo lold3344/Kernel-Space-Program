@@ -194,12 +194,12 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
         let path = entry.path().join("persistent.sfs");
         let meta_path = entry.path().join("persistent.loadmeta");
         let mut save: Option<Save> = None;
-        if meta_path.is_file() {
-            if let Ok(text) = fs::read_to_string(&meta_path) {
-                let last_write = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
-                if let Ok(parsed) = parse_loadmeta(&text, last_write) {
-                    save = Some(parsed);
-                }
+        if meta_path.is_file()
+            && let Ok(text) = fs::read_to_string(&meta_path)
+        {
+            let last_write = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
+            if let Ok(parsed) = parse_loadmeta(&text, last_write) {
+                save = Some(parsed);
             }
         }
         if save.is_none() {
@@ -212,10 +212,10 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
                 _ => catalog.skipped += 1,
             }
         }
-        if let Some(s) = save {
-            if let Some(name) = entry.file_name().to_str() {
-                entries.push((name.to_string(), s));
-            }
+        if let Some(s) = save
+            && let Some(name) = entry.file_name().to_str()
+        {
+            entries.push((name.to_string(), s));
         }
     }
     paths.sort_by(|a, b| b.cmp(a));
