@@ -97,6 +97,26 @@ impl Browser {
                 save.ut,
                 if save.compatible { "compatible" } else { "incompatible" }
             ));
+            let mut profile_parts = Vec::new();
+            if let Some(funds) = save.funds {
+                profile_parts.push(format!("Funds: {:.0}", funds));
+            }
+            if let Some(science) = save.science {
+                profile_parts.push(format!("Science: {:.0}", science));
+            }
+            if let Some(rep) = save.reputation {
+                profile_parts.push(format!("Rep: {:.1}", rep));
+            }
+            if save.ongoing_contracts > 0 {
+                profile_parts.push(format!("Contracts: {}", save.ongoing_contracts));
+            }
+            if !profile_parts.is_empty() {
+                rows.push(profile_parts.join("   |   "));
+            }
+            if let Some(last_write) = save.last_write {
+                let datetime = format_system_time(last_write);
+                rows.push(format!("Last saved: {datetime}"));
+            }
             let n = save.vessels.len();
             if let Some(i) = self.vessel {
                 if let Some(v) = save.vessels.get(i) {
@@ -223,6 +243,19 @@ impl Browser {
             font.text(images, texture, rect, label);
         }
     }
+}
+
+fn format_system_time(time: std::time::SystemTime) -> String {
+    use std::time::UNIX_EPOCH;
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = duration.as_secs();
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let minutes = (secs % 3600) / 60;
+    let year = 1970 + (days / 365);
+    let month = ((days % 365) / 30) + 1;
+    let day = (days % 30) + 1;
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}")
 }
 
 #[cfg(test)]
