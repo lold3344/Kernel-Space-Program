@@ -246,6 +246,12 @@ mod tests {
                     ut: 42.,
                     vessels: vec!["Probe".into(), "Lander".into()],
                     compatible: true,
+                    funds: None,
+                    science: None,
+                    reputation: None,
+                    ongoing_contracts: 0,
+                    vessel_count: 2,
+                    last_write: None,
                 })
                 .collect(),
             skipped: 1,

@@ -13,6 +13,12 @@ pub struct Save {
     pub ut: f64,
     pub vessels: Vec<String>,
     pub compatible: bool,
+    pub funds: Option<f64>,
+    pub science: Option<f64>,
+    pub reputation: Option<f64>,
+    pub ongoing_contracts: usize,
+    pub vessel_count: usize,
+    pub last_write: Option<std::time::SystemTime>,
 }
 
 fn one<'a>(parent: &'a Node, name: &str) -> Result<&'a Node, String> {
@@ -48,7 +54,7 @@ fn check_version(version: &str) -> bool {
     rev >= 0
 }
 
-fn parse(text: &str) -> Result<Save, String> {
+fn parse(text: &str, last_write: Option<std::time::SystemTime>) -> Result<Save, String> {
     let root = config::parse(text.trim_start_matches('\u{feff}'))?;
     let game = one(&root, "GAME")?;
     let flight = one(game, "FLIGHTSTATE")?;
@@ -68,7 +74,7 @@ fn parse(text: &str) -> Result<Save, String> {
     {
         return Err("Invalid UT".into());
     }
-    let vessels = flight
+    let vessels: Vec<String> = flight
         .children("VESSEL")
         .map(|v| {
             let field = |key| {
@@ -87,6 +93,32 @@ fn parse(text: &str) -> Result<Save, String> {
         .collect();
     let version = game.required("version")?.to_string();
     let compatible = check_version(&version);
+    let funds = game
+        .values("funds")
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.);
+    let science = game
+        .values("science")
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.);
+    let reputation = game
+        .values("reputationPercent")
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .map(|v| v / 10.);
+    let ongoing_contracts = game
+        .children("ONGOINGCONTRACT")
+        .count();
+    let vessel_count = vessels
+        .iter()
+        .filter(|v| {
+            let name = v.split('|').next().unwrap_or("").trim();
+            name != "Flag" && name != "DeployedSciencePart"
+        })
+        .count();
     Ok(Save {
         title: game.required("Title")?.into(),
         mode: game.required("Mode")?.into(),
@@ -94,10 +126,16 @@ fn parse(text: &str) -> Result<Save, String> {
         ut: flight_ut,
         vessels,
         compatible,
+        funds,
+        science,
+        reputation,
+        ongoing_contracts,
+        vessel_count,
+        last_write,
     })
 }
 
-fn parse_loadmeta(text: &str) -> Result<Save, String> {
+fn parse_loadmeta(text: &str, last_write: Option<std::time::SystemTime>) -> Result<Save, String> {
     let root = config::parse(text.trim_start_matches('\u{feff}'))?;
     let game = one(&root, "GAME")?;
     let ut = game
@@ -116,6 +154,16 @@ fn parse_loadmeta(text: &str) -> Result<Save, String> {
         ut,
         vessels: vec![],
         compatible,
+        funds: game.values("funds").next().and_then(|v| v.parse().ok()),
+        science: game.values("science").next().and_then(|v| v.parse().ok()),
+        reputation: game
+            .values("reputationPercent")
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| v / 10.),
+        ongoing_contracts: 0,
+        vessel_count: 0,
+        last_write,
     })
 }
 
@@ -148,14 +196,18 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
         let mut save: Option<Save> = None;
         if meta_path.is_file() {
             if let Ok(text) = fs::read_to_string(&meta_path) {
-                if let Ok(parsed) = parse_loadmeta(&text) {
+                let last_write = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
+                if let Ok(parsed) = parse_loadmeta(&text, last_write) {
                     save = Some(parsed);
                 }
             }
         }
         if save.is_none() {
             match path.symlink_metadata() {
-                Ok(meta) if meta.is_file() => paths.push((meta.modified().ok(), path)),
+                Ok(meta) if meta.is_file() => {
+                    let last_write = meta.modified().ok();
+                    paths.push((last_write, path, last_write))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 _ => catalog.skipped += 1,
             }
@@ -167,10 +219,10 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
         }
     }
     paths.sort_by(|a, b| b.cmp(a));
-    for (_, path) in paths {
+    for (_, path, last_write) in paths {
         match fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|text| parse(&text))
+            .and_then(|text| parse(&text, last_write))
         {
             Ok(save) => {
                 if let Some(name) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
@@ -197,14 +249,14 @@ mod tests {
 
     #[test]
     fn only_direct_vessels_and_unambiguous_clock_are_accepted() {
-        let save = parse(&format!("\u{feff}{SAMPLE}")).unwrap();
+        let save = parse(&format!("\u{feff}{SAMPLE}"), None).unwrap();
         assert_eq!(save.vessels.len(), 2);
         assert_eq!(save.ut, 42.5);
         assert!(save.compatible);
         for invalid in ["NaN", "inf", "-1", "42\nUT = 9"] {
-            assert!(parse(&SAMPLE.replace("42.5", invalid)).is_err());
+            assert!(parse(&SAMPLE.replace("42.5", invalid), None).is_err());
         }
-        assert!(parse(&format!("{SAMPLE}\n{SAMPLE}")).is_err());
+        assert!(parse(&format!("{SAMPLE}\n{SAMPLE}"), None).is_err());
     }
 
     #[test]
@@ -217,6 +269,18 @@ mod tests {
         assert!(!check_version("0.18.3"));
         assert!(!check_version("1.12"));
         assert!(!check_version("invalid"));
+    }
+
+    #[test]
+    fn profile_stats_are_parsed_from_persistent_sfs() {
+        let save_text = "GAME {\nTitle = Test\nversion = 1.12.5\nMode = SANDBOX\nUT = 100.0\nfunds = 25000\nscience = 42\nreputationPercent = 15\nONGOINGCONTRACT {}\nONGOINGCONTRACT {}\nFLIGHTSTATE {\nUT = 100.0\nVESSEL { name = Probe }\nVESSEL { name = Flag }\nVESSEL { name = Ship }\n}\n}";
+        let save = parse(save_text, None).unwrap();
+        assert_eq!(save.funds, Some(25000.0));
+        assert_eq!(save.science, Some(42.0));
+        assert_eq!(save.reputation, Some(1.5));
+        assert_eq!(save.ongoing_contracts, 2);
+        assert_eq!(save.vessel_count, 2);
+        assert!(save.last_write.is_none());
     }
 
     #[test]
