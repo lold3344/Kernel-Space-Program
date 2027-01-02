@@ -248,6 +248,24 @@ mod tests {
     const SAMPLE: &str = "GAME {\nTitle = Test\nversion = 1.12.5\nMode = SANDBOX\nUT = 42.5\nSCENARIO { VESSEL {} }\nFLIGHTSTATE {\nUT = 42.5\nVESSEL { name = Probe }\nVESSEL { name = Ship }\n}\n}";
 
     #[test]
+    fn parse_loadmeta_extracts_core_fields_without_vessels() {
+        let meta = "GAME {\nTitle = Career Save\nversion = 1.12.5\nMode = CAREER\nUT = 12345.6\nfunds = 50000\nscience = 100\nreputationPercent = 25\n}";
+        let save = parse_loadmeta(meta, None).unwrap();
+        assert_eq!(save.title, "Career Save");
+        assert_eq!(save.mode, "CAREER");
+        assert_eq!(save.version, "1.12.5");
+        assert_eq!(save.ut, 12345.6);
+        assert!(save.compatible);
+        assert_eq!(save.funds, Some(50000.0));
+        assert_eq!(save.science, Some(100.0));
+        assert_eq!(save.reputation, Some(2.5));
+        assert_eq!(save.ongoing_contracts, 0);
+        assert_eq!(save.vessel_count, 0);
+        assert!(save.vessels.is_empty());
+        assert!(save.last_write.is_none());
+    }
+
+    #[test]
     fn only_direct_vessels_and_unambiguous_clock_are_accepted() {
         let save = parse(&format!("\u{feff}{SAMPLE}"), None).unwrap();
         assert_eq!(save.vessels.len(), 2);
