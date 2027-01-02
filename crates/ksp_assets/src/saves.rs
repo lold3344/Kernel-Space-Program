@@ -97,6 +97,28 @@ fn parse(text: &str) -> Result<Save, String> {
     })
 }
 
+fn parse_loadmeta(text: &str) -> Result<Save, String> {
+    let root = config::parse(text.trim_start_matches('\u{feff}'))?;
+    let game = one(&root, "GAME")?;
+    let ut = game
+        .required("UT")?
+        .parse::<f64>()
+        .map_err(|_| "Invalid UT")?;
+    if !ut.is_finite() || ut < 0. {
+        return Err("Invalid UT".into());
+    }
+    let version = game.required("version")?.to_string();
+    let compatible = check_version(&version);
+    Ok(Save {
+        title: game.required("Title")?.into(),
+        mode: game.required("Mode")?.into(),
+        version,
+        ut,
+        vessels: vec![],
+        compatible,
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub saves: Vec<Save>,
@@ -105,6 +127,7 @@ pub struct Catalog {
 
 pub fn scan(root: &Path) -> std::io::Result<Catalog> {
     let mut catalog = Catalog::default();
+    let mut entries: Vec<(String, Save)> = Vec::new();
     let mut paths = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -121,10 +144,26 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
             continue;
         }
         let path = entry.path().join("persistent.sfs");
-        match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() => paths.push((meta.modified().ok(), path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => catalog.skipped += 1,
+        let meta_path = entry.path().join("persistent.loadmeta");
+        let mut save: Option<Save> = None;
+        if meta_path.is_file() {
+            if let Ok(text) = fs::read_to_string(&meta_path) {
+                if let Ok(parsed) = parse_loadmeta(&text) {
+                    save = Some(parsed);
+                }
+            }
+        }
+        if save.is_none() {
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => paths.push((meta.modified().ok(), path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => catalog.skipped += 1,
+            }
+        }
+        if let Some(s) = save {
+            if let Some(name) = entry.file_name().to_str() {
+                entries.push((name.to_string(), s));
+            }
         }
     }
     paths.sort_by(|a, b| b.cmp(a));
@@ -133,14 +172,21 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
             .map_err(|e| e.to_string())
             .and_then(|text| parse(&text))
         {
-            Ok(save) => catalog.saves.push(save),
+            Ok(save) => {
+                if let Some(name) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                    entries.push((name.to_string(), save));
+                }
+            }
             Err(reason) => {
                 eprintln!("Skipping {}: {reason}", path.display());
                 catalog.skipped += 1;
             }
         }
     }
-    catalog.saves = alpha_numeric::order_by_alpha_numeric(catalog.saves, |save| &save.title);
+    catalog.saves = alpha_numeric::order_by_alpha_numeric(entries, |(_, save)| &save.title)
+        .into_iter()
+        .map(|(_, save)| save)
+        .collect();
     Ok(catalog)
 }
 
