@@ -207,13 +207,14 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
             match path.symlink_metadata() {
                 Ok(meta) if meta.is_file() => {
                     let last_write = meta.modified().ok();
-                    paths.push((last_write, path, last_write))
+                    paths.push((last_write, path, last_write));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => catalog.skipped += 1,
+                _ => {
+                    catalog.skipped += 1;
+                }
             }
-        }
-        if let Some(s) = save
+        } else if let Some(s) = save
             && let Some(name) = entry.file_name().to_str()
         {
             entries.push((name.to_string(), s));
