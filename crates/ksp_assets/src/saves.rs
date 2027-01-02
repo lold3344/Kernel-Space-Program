@@ -1,5 +1,8 @@
 //! Read-only index of stock save slots. Do not confuse scenarios or backups with campaigns.
-use crate::config::{self, Node};
+use crate::{
+    alpha_numeric,
+    config::{self, Node},
+};
 use std::{fs, path::Path};
 
 #[derive(Debug)]
@@ -109,6 +112,7 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
             }
         }
     }
+    catalog.saves = alpha_numeric::order_by_alpha_numeric(catalog.saves, |save| &save.title);
     Ok(catalog)
 }
 
