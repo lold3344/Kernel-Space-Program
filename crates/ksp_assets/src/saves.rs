@@ -38,21 +38,8 @@ fn check_version(version: &str) -> bool {
     let Ok(major) = parts[0].parse::<i32>() else { return false; };
     let Ok(minor) = parts[1].parse::<i32>() else { return false; };
     let Ok(rev) = parts[2].parse::<i32>() else { return false; };
-    // KSP 1.12.5 requires minimum version 0.21.0.
-    // Check version major, minor, and revision components strictly.
-    if major > 0 {
-        return true;
-    }
-    if major < 0 {
-        return false;
-    }
-    if minor > 21 {
-        return true;
-    }
-    if minor < 21 {
-        return false;
-    }
-    rev >= 0
+    let version = (major, minor, rev);
+    (0, 21, 0) <= version && version <= (1, 12, 5)
 }
 
 fn parse(text: &str, last_write: Option<std::time::SystemTime>) -> Result<Save, String> {
@@ -136,35 +123,92 @@ fn parse(text: &str, last_write: Option<std::time::SystemTime>) -> Result<Save, 
     })
 }
 
-fn parse_loadmeta(text: &str, last_write: Option<std::time::SystemTime>) -> Result<Save, String> {
-    let root = config::parse(text.trim_start_matches('\u{feff}'))?;
-    let game = one(&root, "GAME")?;
-    let ut = game
+fn dotnet_ticks(time: std::time::SystemTime) -> Result<i64, String> {
+    const UNIX_EPOCH_TICKS: u128 = 621_355_968_000_000_000;
+    let duration = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "Invalid persistent.sfs timestamp")?;
+    let ticks = UNIX_EPOCH_TICKS + duration.as_nanos() / 100;
+    i64::try_from(ticks).map_err(|_| "Invalid persistent.sfs timestamp".into())
+}
+
+fn parse_loadmeta(
+    text: &str,
+    title: &str,
+    persistent_last_write: Option<std::time::SystemTime>,
+) -> Result<Save, String> {
+    let root = config::parse(text)?;
+    let stored_last_write = root
+        .required("lastWriteTime")?
+        .parse::<i64>()
+        .map_err(|_| "Invalid lastWriteTime")?;
+    let persistent_last_write = persistent_last_write
+        .ok_or("Missing persistent.sfs timestamp")
+        .and_then(dotnet_ticks)?;
+    if stored_last_write != persistent_last_write {
+        return Err("Stale load metadata".into());
+    }
+    root.required("missionExpansionVersion")?;
+    let game_null = root
+        .values("gameNull")
+        .next()
+        .map(str::parse::<bool>)
+        .transpose()
+        .map_err(|_| "Invalid gameNull")?
+        .unwrap_or(false);
+    if game_null {
+        return Err("Save metadata has no game".into());
+    }
+    let ut = root
         .required("UT")?
         .parse::<f64>()
         .map_err(|_| "Invalid UT")?;
     if !ut.is_finite() || ut < 0. {
         return Err("Invalid UT".into());
     }
-    let version = game.required("version")?.to_string();
+    let version = root.required("kspVersion")?.to_string();
     let compatible = check_version(&version);
+    let parse_optional = |key: &str| -> Result<Option<f64>, String> {
+        root.values(key)
+            .next()
+            .map(|value| {
+                value
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid {key}"))
+                    .and_then(|value| {
+                        if value.is_finite() && value >= 0. {
+                            Ok(value)
+                        } else {
+                            Err(format!("Invalid {key}"))
+                        }
+                    })
+            })
+            .transpose()
+    };
+    let reputation = parse_optional("reputationPercent")?.map(|value| value / 10.);
     Ok(Save {
-        title: game.required("Title")?.into(),
-        mode: game.required("Mode")?.into(),
+        title: title.into(),
+        mode: root.required("gameMode")?.into(),
         version,
         ut,
         vessels: vec![],
         compatible,
-        funds: game.values("funds").next().and_then(|v| v.parse().ok()),
-        science: game.values("science").next().and_then(|v| v.parse().ok()),
-        reputation: game
-            .values("reputationPercent")
+        funds: parse_optional("funds")?,
+        science: parse_optional("science")?,
+        reputation,
+        ongoing_contracts: root
+            .values("ongoingContracts")
             .next()
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|v| v / 10.),
-        ongoing_contracts: 0,
-        vessel_count: 0,
-        last_write,
+            .map(|value| value.parse::<usize>().map_err(|_| "Invalid ongoingContracts"))
+            .transpose()?
+            .unwrap_or(0),
+        vessel_count: root
+            .values("vesselCount")
+            .next()
+            .map(|value| value.parse::<usize>().map_err(|_| "Invalid vesselCount"))
+            .transpose()?
+            .unwrap_or(0),
+        last_write: Some(persistent_last_write.into()),
     })
 }
 
@@ -187,37 +231,35 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
                     .to_string_lossy()
                     .to_ascii_lowercase()
                     .as_str(),
-                "scenarios" | "training"
+                "scenarios" | "training" | "missions" | "test_missions" | ".svn"
             )
         {
             continue;
         }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
         let path = entry.path().join("persistent.sfs");
         let meta_path = entry.path().join("persistent.loadmeta");
-        let mut save: Option<Save> = None;
-        if meta_path.is_file()
-            && let Ok(text) = fs::read_to_string(&meta_path)
-        {
-            let last_write = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
-            if let Ok(parsed) = parse_loadmeta(&text, last_write) {
-                save = Some(parsed);
+        let last_write = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta.modified().ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                catalog.skipped += 1;
+                continue;
             }
-        }
-        if save.is_none() {
-            match path.symlink_metadata() {
-                Ok(meta) if meta.is_file() => {
-                    let last_write = meta.modified().ok();
-                    paths.push((last_write, path, last_write));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {
-                    catalog.skipped += 1;
-                }
-            }
-        } else if let Some(s) = save
-            && let Some(name) = entry.file_name().to_str()
-        {
-            entries.push((name.to_string(), s));
+        };
+        let save = if meta_path.is_file() {
+            fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|text| parse_loadmeta(&text, &name, last_write).ok())
+        } else {
+            None
+        };
+        if let Some(save) = save {
+            entries.push((name, save));
+        } else {
+            paths.push((last_write, path, last_write));
         }
     }
     paths.sort_by(|a, b| b.cmp(a));
@@ -247,13 +289,45 @@ pub fn scan(root: &Path) -> std::io::Result<Catalog> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     const SAMPLE: &str = "GAME {\nTitle = Test\nversion = 1.12.5\nMode = SANDBOX\nUT = 42.5\nSCENARIO { VESSEL {} }\nFLIGHTSTATE {\nUT = 42.5\nVESSEL { name = Probe }\nVESSEL { name = Ship }\n}\n}";
 
+    fn sample_loadmeta(last_write: i64, title: &str, funds: u32) -> String {
+        format!(
+            "vesselCount = 3\nUT = 12345.6\ngameMode = CAREER\ngameNull = False\nkspVersion = 1.12.5\nfunds = {funds}\nscience = 100\nreputationPercent = 25\nongoingContracts = 2\nmissionExpansionVersion = 1.2.0\nlastWriteTime = {last_write}\nname = {title}\n"
+        )
+    }
+
+    fn make_slot(root: &Path, name: &str, persistent: &str, last_write: std::time::SystemTime) {
+        let slot = root.join(name);
+        fs::create_dir_all(&slot).unwrap();
+        let save_path = slot.join("persistent.sfs");
+        fs::write(&save_path, persistent).unwrap();
+        let seconds = last_write
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "(Get-Item -LiteralPath '{}').LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds({seconds}).UtcDateTime",
+                    save_path.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
     #[test]
-    fn parse_loadmeta_extracts_core_fields_without_vessels() {
-        let meta = "GAME {\nTitle = Career Save\nversion = 1.12.5\nMode = CAREER\nUT = 12345.6\nfunds = 50000\nscience = 100\nreputationPercent = 25\n}";
-        let save = parse_loadmeta(meta, None).unwrap();
-        assert_eq!(save.title, "Career Save");
+    fn parse_loadmeta_extracts_flat_profile_with_persistent_timestamp() {
+        let written = std::time::UNIX_EPOCH + Duration::from_secs(12345);
+        let ticks = dotnet_ticks(written).unwrap();
+        let meta = sample_loadmeta(ticks, "Career Save", 50000);
+        let save = parse_loadmeta(&meta, "Campaign", Some(written)).unwrap();
+        assert_eq!(save.title, "Campaign");
         assert_eq!(save.mode, "CAREER");
         assert_eq!(save.version, "1.12.5");
         assert_eq!(save.ut, 12345.6);
@@ -261,10 +335,14 @@ mod tests {
         assert_eq!(save.funds, Some(50000.0));
         assert_eq!(save.science, Some(100.0));
         assert_eq!(save.reputation, Some(2.5));
-        assert_eq!(save.ongoing_contracts, 0);
-        assert_eq!(save.vessel_count, 0);
+        assert_eq!(save.ongoing_contracts, 2);
+        assert_eq!(save.vessel_count, 3);
         assert!(save.vessels.is_empty());
-        assert!(save.last_write.is_none());
+        assert_eq!(save.last_write, Some(written));
+        assert!(parse_loadmeta(&meta, "Campaign", None).is_err());
+        assert!(parse_loadmeta(&sample_loadmeta(ticks + 1, "Campaign", 50000), "Campaign", Some(written)).is_err());
+        assert!(parse_loadmeta(&meta.replace("missionExpansionVersion = 1.2.0\n", ""), "Campaign", Some(written)).is_err());
+        assert!(parse_loadmeta(&meta.replace("gameNull = False", "gameNull = True"), "Campaign", Some(written)).is_err());
     }
 
     #[test]
@@ -285,6 +363,10 @@ mod tests {
         assert!(check_version("1.0.0"));
         assert!(check_version("0.21.0"));
         assert!(check_version("0.21.1"));
+        assert!(check_version("1.12.5"));
+        assert!(!check_version("1.12.6"));
+        assert!(!check_version("1.13.0"));
+        assert!(!check_version("2.0.0"));
         assert!(!check_version("0.20.0"));
         assert!(!check_version("0.18.3"));
         assert!(!check_version("1.12"));
@@ -316,6 +398,9 @@ mod tests {
         for (dir, content) in [
             ("campaign", SAMPLE),
             ("training", SAMPLE),
+            ("missions", SAMPLE),
+            ("test_missions", SAMPLE),
+            (".svn", SAMPLE),
             ("bad", "GAME {"),
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
@@ -347,6 +432,60 @@ mod tests {
             SAMPLE
         );
         assert_eq!(fs::read_to_string(external_save).unwrap(), SAMPLE);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scan_uses_only_fresh_loadmeta_and_falls_back_without_writing() {
+        let root = std::env::temp_dir().join(format!(
+            "ksp-loadmeta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let written = std::time::UNIX_EPOCH + Duration::from_secs(12345);
+        let ticks = dotnet_ticks(written).unwrap();
+        let mut sidecars = Vec::new();
+        for (name, funds, stored_ticks) in [
+            ("fresh", 50000, ticks),
+            ("stale", 90000, ticks + 1),
+            ("invalid", 90000, ticks),
+        ] {
+            make_slot(&root, name, SAMPLE, written);
+            let path = root.join(name).join("persistent.loadmeta");
+            let mut metadata = sample_loadmeta(stored_ticks, "Sidecar title", funds);
+            if name == "invalid" {
+                metadata = metadata.replace("missionExpansionVersion = 1.2.0\n", "");
+            }
+            fs::write(&path, metadata).unwrap();
+            sidecars.push((path, fs::read(&path).unwrap()));
+        }
+        let before: Vec<_> = ["fresh", "stale", "invalid"]
+            .map(|name| {
+                let path = root.join(name).join("persistent.sfs");
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .into();
+
+        let catalog = scan(&root).unwrap();
+        let by_title: std::collections::HashMap<_, _> = catalog
+            .saves
+            .iter()
+            .map(|save| (save.title.as_str(), save))
+            .collect();
+        assert_eq!(by_title.len(), 3);
+        assert_eq!(by_title["fresh"].funds, Some(50000.));
+        assert_eq!(by_title["fresh"].vessel_count, 3);
+        assert_eq!(by_title["stale"].title, "Test");
+        assert_eq!(by_title["stale"].funds, Some(25000.));
+        assert_eq!(by_title["invalid"].title, "Test");
+        assert_eq!(by_title["invalid"].vessel_count, 2);
+        for (path, contents) in before.into_iter().chain(sidecars) {
+            assert_eq!(fs::read(path).unwrap(), contents);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
