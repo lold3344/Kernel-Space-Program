@@ -10,3 +10,4 @@ workspace = true
 yaml-rust2 = "0.13"
 png = "0.17"
 icu_collator = "2.4.1"
+icu_properties = "2.4.0"

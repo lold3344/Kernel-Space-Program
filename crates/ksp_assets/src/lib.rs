@@ -1,3 +1,4 @@
+pub mod alpha_numeric;
 pub mod animation;
 pub mod asset_parser;
 pub mod config;
