@@ -264,6 +264,16 @@ mod tests {
     use NamedKey::*;
 
     #[test]
+    fn format_system_time_formats_epoch_and_known_timestamps() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(format_system_time(UNIX_EPOCH), "1970-01-01 00:00");
+        let one_day = UNIX_EPOCH + Duration::from_secs(86400);
+        assert_eq!(format_system_time(one_day), "1970-01-02 00:00");
+        let mixed = UNIX_EPOCH + Duration::from_secs(86400 + 3600 + 60);
+        assert_eq!(format_system_time(mixed), "1970-01-02 01:01");
+    }
+
+    #[test]
     fn inspect_wraps_and_escape_returns_to_the_same_slot() {
         let mut browser = Browser::default();
         assert!(browser.key(Escape));
