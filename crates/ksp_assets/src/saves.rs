@@ -12,6 +12,7 @@ pub struct Save {
     pub version: String,
     pub ut: f64,
     pub vessels: Vec<String>,
+    pub compatible: bool,
 }
 
 fn one<'a>(parent: &'a Node, name: &str) -> Result<&'a Node, String> {
@@ -21,6 +22,30 @@ fn one<'a>(parent: &'a Node, name: &str) -> Result<&'a Node, String> {
         return Err(format!("Duplicate {name}"));
     }
     Ok(first)
+}
+
+fn check_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let Ok(major) = parts[0].parse::<i32>() else { return false; };
+    let Ok(minor) = parts[1].parse::<i32>() else { return false; };
+    let Ok(rev) = parts[2].parse::<i32>() else { return false; };
+    // KSP 1.12.5 requires minimum version 0.21.0
+    if major > 0 {
+        return true;
+    }
+    if major < 0 {
+        return false;
+    }
+    if minor > 21 {
+        return true;
+    }
+    if minor < 21 {
+        return false;
+    }
+    rev >= 0
 }
 
 fn parse(text: &str) -> Result<Save, String> {
@@ -60,12 +85,15 @@ fn parse(text: &str) -> Result<Save, String> {
             )
         })
         .collect();
+    let version = game.required("version")?.to_string();
+    let compatible = check_version(&version);
     Ok(Save {
         title: game.required("Title")?.into(),
         mode: game.required("Mode")?.into(),
-        version: game.required("version")?.into(),
+        version,
         ut: flight_ut,
         vessels,
+        compatible,
     })
 }
 
@@ -126,10 +154,23 @@ mod tests {
         let save = parse(&format!("\u{feff}{SAMPLE}")).unwrap();
         assert_eq!(save.vessels.len(), 2);
         assert_eq!(save.ut, 42.5);
+        assert!(save.compatible);
         for invalid in ["NaN", "inf", "-1", "42\nUT = 9"] {
             assert!(parse(&SAMPLE.replace("42.5", invalid)).is_err());
         }
         assert!(parse(&format!("{SAMPLE}\n{SAMPLE}")).is_err());
+    }
+
+    #[test]
+    fn version_compatibility_follows_ksp_1_12_5_rules() {
+        assert!(check_version("1.12.5"));
+        assert!(check_version("1.0.0"));
+        assert!(check_version("0.21.0"));
+        assert!(check_version("0.21.1"));
+        assert!(!check_version("0.20.0"));
+        assert!(!check_version("0.18.3"));
+        assert!(!check_version("1.12"));
+        assert!(!check_version("invalid"));
     }
 
     #[test]

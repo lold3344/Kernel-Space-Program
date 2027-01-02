@@ -91,8 +91,11 @@ impl Browser {
                 save.title
             ));
             rows.push(format!(
-                "{}   |   KSP {}   |   UT {:.0} s",
-                save.mode, save.version, save.ut
+                "{}   |   KSP {}   |   UT {:.0} s   |   {}",
+                save.mode,
+                save.version,
+                save.ut,
+                if save.compatible { "compatible" } else { "incompatible" }
             ));
             let n = save.vessels.len();
             if let Some(i) = self.vessel {
@@ -242,6 +245,7 @@ mod tests {
                     version: "1.12.5".into(),
                     ut: 42.,
                     vessels: vec!["Probe".into(), "Lander".into()],
+                    compatible: true,
                 })
                 .collect(),
             skipped: 1,
