@@ -39,6 +39,7 @@ fn check_version(version: &str) -> bool {
     let Ok(minor) = parts[1].parse::<i32>() else { return false; };
     let Ok(rev) = parts[2].parse::<i32>() else { return false; };
     // KSP 1.12.5 requires minimum version 0.21.0
+    // Check version major, minor, and revision components strictly.
     if major > 0 {
         return true;
     }
